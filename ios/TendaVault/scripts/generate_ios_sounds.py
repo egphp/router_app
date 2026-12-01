@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """
 Generate Egyptian Baladi iOS APNs alert sounds (.caf) for TendaVault (تندا).
-Uses Chrome 9224 (Michael's second account, AI Studio ULTRA playground, key_off, voice Bodi).
+Uses /home/egphp/public_html/voice/core.php on egphp with Google's native Egyptian Arabic voice
+('ar-eg-storyteller-2') and an energetic Cairo Masri Baladi alert delivery style.
 """
 from __future__ import annotations
 
@@ -14,7 +15,11 @@ import time
 from pathlib import Path
 
 SAMPLE_RATE = 24000
-BALADI_STYLE = "loud, clear, energetic, urgent phone alert, crisp diction, no whispering"
+VOICE_ID = "ar-eg-storyteller-2"
+BALADI_STYLE = (
+    "authentic Egyptian Baladi Cairo dialect, loud, clear, energetic, urgent phone alert, "
+    "hard Egyptian G for Jeem, Egyptian glottal Qaf, crisp diction, no whispering"
+)
 
 SOUNDS: dict[str, dict] = {
     "tenda_attack": {
@@ -41,22 +46,19 @@ SOUNDS: dict[str, dict] = {
 
 
 def synthesize_remote_pcm(text: str, style: str) -> bytes:
-    py_code = (
-        "import base64, importlib.util, sys\n"
-        "sys.path.insert(0, '/home/egphp/public_html/tools')\n"
-        "import cdplib\n"
-        "cdplib.CDP = 'http://127.0.0.1:9224'\n"
-        "spec = importlib.util.spec_from_file_location('aistudio_tts', '/home/egphp/public_html/voice/bin/aistudio-tts.py')\n"
-        "mod = importlib.util.module_from_spec(spec)\n"
-        "spec.loader.exec_module(mod)\n"
-        f"pcm = mod.synthesize({json.dumps(text, ensure_ascii=False)}, voice_name='Bodi', style={json.dumps(style)})\n"
-        "print('PCM_B64:' + base64.b64encode(pcm).decode('ascii'))\n"
+    php_code = (
+        '<?php\n'
+        'require_once "/home/egphp/public_html/voice/core.php";\n'
+        f'$req = ["text" => {json.dumps(text, ensure_ascii=False)}, "style" => {json.dumps(style)}];\n'
+        f'$pcm = tts_synthesize_pcm($req, {json.dumps(VOICE_ID)}, "egyptian");\n'
+        'if (!$pcm || strlen($pcm) < 4800) { fwrite(STDERR, "TTS_EMPTY\\n"); exit(2); }\n'
+        'echo "PCM_B64:" . base64_encode($pcm) . "\\n";\n'
     )
     last_err = ""
     for attempt in range(3):
         proc = subprocess.run(
-            ["ssh", "-o", "ConnectTimeout=20", "-o", "ServerAliveInterval=15", "egphp", "sudo", "-n", "-u", "egphp", "python3", "-"],
-            input=py_code,
+            ["ssh", "-o", "ConnectTimeout=20", "-o", "ServerAliveInterval=15", "egphp", "sudo", "-n", "-u", "egphp", "php"],
+            input=php_code,
             capture_output=True,
             text=True,
             timeout=180,
@@ -67,7 +69,7 @@ def synthesize_remote_pcm(text: str, style: str) -> bytes:
                     return base64.b64decode(line[len("PCM_B64:") :].strip())
         last_err = f"rc={proc.returncode} {proc.stderr[-300:]}"
         time.sleep(3 * (attempt + 1))
-    raise RuntimeError(f"AI Studio 9224 TTS failed after retries: {last_err}")
+    raise RuntimeError(f"egphp voice/core.php ({VOICE_ID}) TTS failed after retries: {last_err}")
 
 
 def build_caf(name: str, spec: dict, out_caf: Path) -> None:

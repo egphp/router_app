@@ -41,14 +41,26 @@ function providerJwt(cfg: { key: string; keyId: string; teamId: string }): strin
   return token;
 }
 
+function resolveTendaApnsSound(payload: PushPayload): string {
+  const hay = `${payload.tag ?? ''} ${payload.url ?? ''} ${payload.title ?? ''} ${payload.body ?? ''}`.toLowerCase();
+  if (/(attack|security|block|nsfw|هجوم|اختراق|حظر|أمن)/.test(hay)) return 'tenda_attack.caf';
+  if (/(outage|offline|down|reboot|انقطاع|فصل|إعادة تشغيل)/.test(hay)) return 'tenda_outage.caf';
+  if (/(device|traffic|spike|threshold|جهاز|استهلاك)/.test(hay)) return 'tenda_device.caf';
+  return 'tenda_test.caf';
+}
+
 function postAlert(host: string, token: string, topic: string, jwt: string, payload: PushPayload): Promise<number> {
   return new Promise((resolve) => {
     const client = http2.connect(`https://${host}`);
+    const soundFile = resolveTendaApnsSound(payload);
+    const urgent = soundFile === 'tenda_attack.caf' || soundFile === 'tenda_outage.caf';
     const body = JSON.stringify({
       aps: {
         alert: { title: payload.title, body: payload.body },
-        sound: 'default',
+        sound: soundFile,
+        ...(urgent ? { 'interruption-level': 'time-sensitive' } : {}),
       },
+      sound_file: soundFile,
       url: payload.url || '/',
     });
     const req = client.request({
