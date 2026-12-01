@@ -7,8 +7,8 @@ options:
 settings:
   base:
     DEVELOPMENT_TEAM: 9SDH6224ZX
-    MARKETING_VERSION: "1.0.0"
-    CURRENT_PROJECT_VERSION: "4"
+    MARKETING_VERSION: "1.0.1"
+    CURRENT_PROJECT_VERSION: "5"
     SWIFT_VERSION: "5.9"
     TARGETED_DEVICE_FAMILY: "1"
     SUPPORTS_MACCATALYST: NO
@@ -30,7 +30,11 @@ targets:
           - Info.plist
           - "*.entitlements"
           - PrivacyInfo.xcprivacy
+          - "Sounds/**"
       - path: App/PrivacyInfo.xcprivacy
+        buildPhase: resources
+      - path: App/Sounds
+        type: group
         buildPhase: resources
     dependencies:
       - package: OwnerDeviceAuth

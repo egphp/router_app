@@ -1,4 +1,5 @@
 import Combine
+import AVFoundation
 import Foundation
 import OwnerDeviceAuth
 import UIKit
@@ -35,11 +36,43 @@ final class VaultAppDelegate: NSObject, UIApplicationDelegate, UNUserNotificatio
         NotificationCenter.default.post(name: .tendaApnsToken, object: hex)
     }
 
+    private static var foregroundAudioPlayer: AVAudioPlayer?
+
+    private nonisolated static func resolveSoundFile(from info: [AnyHashable: Any]) -> String {
+        if let explicit = (info["sound_file"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+           explicit.hasSuffix(".caf") { return explicit }
+        if let apsSound = ((info["aps"] as? [String: Any])?["sound"] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           apsSound.hasSuffix(".caf") { return apsSound }
+        let kind = ((info["kind"] as? String) ?? (info["url"] as? String) ?? "").lowercased()
+        if kind.contains("attack") || kind.contains("security") || kind.contains("block") { return "tenda_attack.caf" }
+        if kind.contains("outage") || kind.contains("offline") || kind.contains("down") { return "tenda_outage.caf" }
+        if kind.contains("device") || kind.contains("traffic") || kind.contains("spike") { return "tenda_device.caf" }
+        return "tenda_test.caf"
+    }
+
+    @MainActor
+    private static func playBundledSound(named fileName: String) {
+        let base = (fileName as NSString).deletingPathExtension
+        guard let url = Bundle.main.url(forResource: base, withExtension: "caf") else { return }
+        do {
+            try AVAudioSession.sharedInstance().setCategory(.playback, mode: .default, options: [.duckOthers])
+            try AVAudioSession.sharedInstance().setActive(true)
+            foregroundAudioPlayer = try AVAudioPlayer(contentsOf: url)
+            foregroundAudioPlayer?.prepareToPlay()
+            foregroundAudioPlayer?.play()
+        } catch {}
+    }
+
     nonisolated func userNotificationCenter(
         _ center: UNUserNotificationCenter,
         willPresent notification: UNNotification
     ) async -> UNNotificationPresentationOptions {
-        [.banner, .list, .sound]
+        let soundName = Self.resolveSoundFile(from: notification.request.content.userInfo)
+        await MainActor.run {
+            Self.playBundledSound(named: soundName)
+        }
+        return [.banner, .list, .badge]
     }
 
     nonisolated func userNotificationCenter(

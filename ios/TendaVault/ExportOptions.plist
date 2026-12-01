@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>method</key>
+	<string>app-store-connect</string>
+	<key>signingStyle</key>
+	<string>manual</string>
+	<key>teamID</key>
+	<string>9SDH6224ZX</string>
+	<key>signingCertificate</key>
+	<string>F3F110C82948BCF7630D09906DF4CF2ECA8B9222</string>
+	<key>provisioningProfiles</key>
+	<dict>
+		<key>com.tveg.tendavault</key>
+		<string>Tenda Vault AppStore</string>
+	</dict>
+	<key>uploadSymbols</key>
+	<true/>
+	<key>manageAppVersionAndBuildNumber</key>
+	<false/>
+</dict>
+</plist>
