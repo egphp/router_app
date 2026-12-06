@@ -322,6 +322,18 @@ export function syncTrafficControlToDb(
   const txn = db.transaction(() => {
     syncQosDevicesToDb(db, state.qosDevices, now);
 
+    const hasDdnsCol = hasColumn(db, 'router_wan_ports', 'ddns_fqdn');
+    const restorePinnedFqdn =
+      hasDdnsCol && hasTable(db, 'kv')
+        ? db.prepare(`
+            UPDATE router_wan_ports
+            SET ddns_fqdn = (SELECT value FROM kv WHERE key = 'wan.ddns_fqdn.' || router_wan_ports.wan_id)
+            WHERE wan_id = ?
+              AND (ddns_fqdn IS NULL OR TRIM(ddns_fqdn) = '')
+              AND EXISTS (SELECT 1 FROM kv WHERE key = 'wan.ddns_fqdn.' || router_wan_ports.wan_id AND TRIM(value) != '')
+          `)
+        : null;
+
     const wanIds = state.wanPorts.map((p) => p.wanId);
     for (const p of state.wanPorts) {
       upsertWanPort.run({
@@ -335,6 +347,7 @@ export function syncTrafficControlToDb(
         down_flux_bps: p.downFluxBps,
         updated_at: now,
       });
+      restorePinnedFqdn?.run(p.wanId);
     }
     deleteMissingPorts.run(JSON.stringify(wanIds));
 
@@ -530,14 +543,20 @@ export async function processPendingAutoQos(
   if (!hasTable(db, 'device_auto_qos')) return applied;
 
   const supportsReserveCol = hasColumn(db, 'device_auto_qos', 'reserve_state');
+  const hasQosCache = hasTable(db, 'router_qos_limits');
   const cutoff = now - 24 * 60 * 60 * 1000;
+  const waitOnlineClause = hasQosCache
+    ? ` OR (state = 'wait_online' AND attempts < 12 AND EXISTS (SELECT 1 FROM router_qos_limits q WHERE UPPER(q.mac) = UPPER(device_auto_qos.mac)))`
+    : '';
 
   const pending = supportsReserveCol
     ? (db.prepare(`
         SELECT mac, state, target_down_kbs, target_up_kbs, attempts, reserve_state, reserve_attempts
         FROM device_auto_qos
-        WHERE ((state = 'pending' AND attempts < 12) OR (reserve_state = 'pending' AND reserve_attempts < 12))
+        WHERE (
+          ((state = 'pending' AND attempts < 12) OR (reserve_state = 'pending' AND reserve_attempts < 12))
           AND created_at >= ?
+        )${waitOnlineClause}
         ORDER BY created_at ASC
         LIMIT 10
       `).all(cutoff) as Array<{
@@ -552,7 +571,7 @@ export async function processPendingAutoQos(
     : (db.prepare(`
         SELECT mac, state, target_down_kbs, target_up_kbs, attempts, 'skipped' AS reserve_state, 0 AS reserve_attempts
         FROM device_auto_qos
-        WHERE state = 'pending' AND attempts < 12 AND created_at >= ?
+        WHERE (state = 'pending' AND attempts < 12 AND created_at >= ?)${waitOnlineClause}
         ORDER BY created_at ASC
         LIMIT 10
       `).all(cutoff) as Array<{
@@ -615,7 +634,6 @@ export async function processPendingAutoQos(
       `)
     : null;
 
-  const hasQosCache = hasTable(db, 'router_qos_limits');
   const upsertQosCache = hasQosCache
     ? db.prepare(`
         INSERT INTO router_qos_limits (mac, router_id, ip, router_remark, online, download_limit_kbs, upload_limit_kbs, updated_at)
@@ -648,7 +666,7 @@ export async function processPendingAutoQos(
     let appliedUl: number | null = null;
     let appliedIp: string | null = null;
 
-    if (row.state === 'pending' && row.attempts < 12) {
+    if ((row.state === 'pending' || row.state === 'wait_online') && row.attempts < 12) {
       try {
         const res = await router.setDeviceSpeedLimit({
           mac: row.mac,
