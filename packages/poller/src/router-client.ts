@@ -23,9 +23,13 @@ import {
 import {
   DEFAULT_SSH_INTERNAL_PORT,
   FALLBACK_SSH_WAN2_INTERNAL_PORT,
-  WAN1_PROBE_ENDPOINTS,
-  WAN2_PROBE_ENDPOINTS,
+  MAX_DYNAMIC_WAN_PORTS,
+  WAN_PROBE_ENDPOINTS,
+  fallbackSshInternalPortForWan,
+  getWanProbeEndpoints,
   isValidExternalSshPort,
+  isValidPublicIpv4,
+  sshVipForWan,
 } from './wan-public-ip.js';
 
 function encodePassword(plain: string): string {
@@ -951,7 +955,7 @@ export class RouterClient {
 
   /**
    * Ensure `/32` host static routes exist on the Tenda W30E so dedicated public-IP
-   * echo endpoints always egress via `WAN1` and `WAN2` independently.
+   * echo endpoints always egress via each active WAN (`WAN1`, `WAN2`, `WAN3`, `WAN4`, ...) independently.
    * Idempotent: makes zero `setStaticRoute` calls when routes already match.
    */
   async ensureWanProbeStaticRoutes(): Promise<{ ok: boolean; updatedCount: number }> {
@@ -972,17 +976,12 @@ export class RouterClient {
       for (const p of wanPorts) {
         const connected = p.status === 'wired' || p.status === 'connected';
         if (!connected || !p.wanGateway || ipv4ToInt(p.wanGateway) === null) continue;
-        if (p.wanId === 1) {
-          desired.push(
-            { ip: WAN1_PROBE_ENDPOINTS.httpsIp, gateway: p.wanGateway, wanName: 'WAN1' },
-            { ip: WAN1_PROBE_ENDPOINTS.dnsIp, gateway: p.wanGateway, wanName: 'WAN1' },
-          );
-        } else if (p.wanId === 2) {
-          desired.push(
-            { ip: WAN2_PROBE_ENDPOINTS.httpsIp, gateway: p.wanGateway, wanName: 'WAN2' },
-            { ip: WAN2_PROBE_ENDPOINTS.dnsIp, gateway: p.wanGateway, wanName: 'WAN2' },
-          );
-        }
+        const endpoints = getWanProbeEndpoints(p.wanId);
+        if (!endpoints) continue;
+        desired.push(
+          { ip: endpoints.httpsIp, gateway: p.wanGateway, wanName: p.wanName },
+          { ip: endpoints.dnsIp, gateway: p.wanGateway, wanName: p.wanName },
+        );
       }
 
       for (const item of desired) {
@@ -992,7 +991,7 @@ export class RouterClient {
             String(r.staticRouteMask ?? '').trim() === '255.255.255.255',
         );
         if (!existing) {
-          await this.call(['setStaticRoute'], {
+          const addResp = await this.call<{ setStaticRoute?: number }>(['setStaticRoute'], {
             setStaticRoute: {
               type: 'add',
               data: {
@@ -1003,12 +1002,21 @@ export class RouterClient {
               },
             },
           });
-          updatedCount++;
+          if (addResp.setStaticRoute !== undefined && Number(addResp.setStaticRoute) !== 0) {
+            log.warn('router: failed to add /32 WAN probe static route', {
+              ip: item.ip,
+              wan: item.wanName,
+              gateway: item.gateway,
+              code: addResp.setStaticRoute,
+            });
+          } else {
+            updatedCount++;
+          }
         } else if (
           String(existing.staticRouteGateway ?? '').trim() !== item.gateway ||
           String(existing.staticRouteWAN ?? '').trim().toUpperCase() !== item.wanName
         ) {
-          await this.call(['setStaticRoute'], {
+          const editResp = await this.call<{ setStaticRoute?: number }>(['setStaticRoute'], {
             setStaticRoute: {
               type: 'edit',
               data: {
@@ -1020,7 +1028,16 @@ export class RouterClient {
               },
             },
           });
-          updatedCount++;
+          if (editResp.setStaticRoute !== undefined && Number(editResp.setStaticRoute) !== 0) {
+            log.warn('router: failed to update /32 WAN probe static route', {
+              ip: item.ip,
+              wan: item.wanName,
+              gateway: item.gateway,
+              code: editResp.setStaticRoute,
+            });
+          } else {
+            updatedCount++;
+          }
         }
       }
 
@@ -1032,8 +1049,231 @@ export class RouterClient {
   }
 
   /**
+   * Ensure cross-WAN `/32` hairpin static routes exist on the Tenda W30E so LAN clients
+   * (and split-tunnel VPNs) reaching WAN1's public IP egress via WAN2 (and vice versa).
+   * Upstream ISP VDSL modems (e.g. Huawei HG633) lack Hairpin NAT on their LAN side and
+   * return TCP RST (`Connection refused`) when a LAN packet exits the same WAN whose public IP
+   * it targets. Routing each WAN's public IPv4 out the sibling WAN keeps the TCP flow
+   * symmetric across both WANs without requiring client-side changes.
+   *
+   * Never modifies or deletes probe routes (`WAN_PROBE_ENDPOINTS`) or unrelated user routes;
+   * only manages routes matching `previouslyManagedIps` and the supplied `wanPublicIps`.
+   */
+  async ensureWanHairpinStaticRoutes(params: {
+    wanPublicIps: Record<number, string>;
+    previouslyManagedIps?: string[];
+  }): Promise<{
+    ok: boolean;
+    updatedCount: number;
+    deletedCount: number;
+    activeTargets: Record<number, string>;
+  }> {
+    return this.enqueueMutation(async () => {
+      const resp = await this.call<{
+        getWanInfo?: Array<Record<string, unknown>>;
+        getStaticRoute?: Array<Record<string, unknown>>;
+      }>(
+        ['getWanInfo', 'getStaticRoute'],
+        { getWanInfo: '', getStaticRoute: '' },
+      );
+
+      const wanPorts = normalizeWanPorts(resp.getWanInfo, parseFluxString);
+      const staticRoutes = Array.isArray(resp.getStaticRoute) ? resp.getStaticRoute : [];
+      const probeIps = new Set<string>();
+      for (const ep of Object.values(WAN_PROBE_ENDPOINTS)) {
+        probeIps.add(ep.httpsIp);
+        probeIps.add(ep.dnsIp);
+      }
+
+      const isNonRoutablePublic = (ip: string): boolean => {
+        if (!isValidPublicIpv4(ip) || probeIps.has(ip)) return true;
+        const [a, b] = ip.split('.').map(Number);
+        // Also exclude RFC1918 private LAN ranges and CGNAT 100.64.0.0/10
+        if (isValidLanIpv4(ip)) return true;
+        return a === 100 && b >= 64 && b <= 127;
+      };
+
+      const connectedWans = wanPorts
+        .filter((p) => (p.status === 'wired' || p.status === 'connected') && p.wanGateway && ipv4ToInt(p.wanGateway) !== null)
+        .sort((a, b) => a.wanId - b.wanId);
+
+      // Deduplicate public IPs across WANs so VPN/failover leaks never create bogus hairpin routes
+      const wanCountByIp = new Map<string, number>();
+      for (const p of connectedWans) {
+        const pub = String(params.wanPublicIps[p.wanId] ?? '').trim();
+        if (!pub || isNonRoutablePublic(pub)) continue;
+        wanCountByIp.set(pub, (wanCountByIp.get(pub) ?? 0) + 1);
+      }
+
+      const eligibleWans = connectedWans.filter((p) => {
+        const pub = String(params.wanPublicIps[p.wanId] ?? '').trim();
+        return Boolean(pub && !isNonRoutablePublic(pub) && wanCountByIp.get(pub) === 1);
+      });
+
+      const desired: Array<{ wanId: number; ip: string; gateway: string; wanName: string }> = [];
+      if (eligibleWans.length >= 2) {
+        for (let i = 0; i < eligibleWans.length; i++) {
+          const owner = eligibleWans[i]!;
+          const egress = eligibleWans[(i + 1) % eligibleWans.length]!;
+          const ip = String(params.wanPublicIps[owner.wanId] ?? '').trim();
+          desired.push({
+            wanId: owner.wanId,
+            ip,
+            gateway: egress.wanGateway!,
+            wanName: egress.wanName,
+          });
+        }
+      }
+
+      const desiredIps = new Set(desired.map((d) => d.ip));
+      const managedPrevSet = new Set(
+        (params.previouslyManagedIps ?? [])
+          .map((s) => String(s).trim())
+          .filter((s) => s && !probeIps.has(s) && !isValidLanIpv4(s)),
+      );
+
+      const staleRoutes = staticRoutes.filter((r) => {
+        const netIp = String(r.staticRouteNet ?? '').trim();
+        const mask = String(r.staticRouteMask ?? '').trim();
+        return mask === '255.255.255.255' && managedPrevSet.has(netIp) && !desiredIps.has(netIp);
+      });
+
+      let updatedCount = 0;
+      let deletedCount = 0;
+      const activeTargets: Record<number, string> = {};
+
+      for (const item of desired) {
+        const existing = staticRoutes.find(
+          (r) =>
+            String(r.staticRouteNet ?? '').trim() === item.ip &&
+            String(r.staticRouteMask ?? '').trim() === '255.255.255.255',
+        );
+
+        if (existing) {
+          const curGw = String(existing.staticRouteGateway ?? '').trim();
+          const curWan = String(existing.staticRouteWAN ?? '').trim().toUpperCase();
+          if (curGw === item.gateway && curWan === item.wanName.toUpperCase()) {
+            activeTargets[item.wanId] = item.ip;
+            continue;
+          }
+          const editResp = await this.call<{ setStaticRoute?: number }>(['setStaticRoute'], {
+            setStaticRoute: {
+              type: 'edit',
+              data: {
+                ID: Number(existing.ID),
+                staticRouteNet: item.ip,
+                staticRouteMask: '255.255.255.255',
+                staticRouteGateway: item.gateway,
+                staticRouteWAN: item.wanName,
+              },
+            },
+          });
+          if (editResp.setStaticRoute !== undefined && Number(editResp.setStaticRoute) !== 0) {
+            log.warn('router: failed to update /32 cross-WAN hairpin static route', {
+              ip: item.ip,
+              ownerWan: item.wanId,
+              egressWan: item.wanName,
+              gateway: item.gateway,
+              code: editResp.setStaticRoute,
+            });
+          } else {
+            updatedCount++;
+            activeTargets[item.wanId] = item.ip;
+          }
+          continue;
+        }
+
+        // Reuse an obsolete managed hairpin route slot on ISP IP rotation so rules never leak
+        const reusable = staleRoutes.shift();
+        if (reusable) {
+          const editResp = await this.call<{ setStaticRoute?: number }>(['setStaticRoute'], {
+            setStaticRoute: {
+              type: 'edit',
+              data: {
+                ID: Number(reusable.ID),
+                staticRouteNet: item.ip,
+                staticRouteMask: '255.255.255.255',
+                staticRouteGateway: item.gateway,
+                staticRouteWAN: item.wanName,
+              },
+            },
+          });
+          if (editResp.setStaticRoute === undefined || Number(editResp.setStaticRoute) === 0) {
+            updatedCount++;
+            activeTargets[item.wanId] = item.ip;
+            continue;
+          }
+          // Firmware refused changing staticRouteNet in-place; delete the stale slot and add fresh below
+          const delResp = await this.call<{ setStaticRoute?: number }>(['setStaticRoute'], {
+            setStaticRoute: {
+              type: 'delete',
+              data: [Number(reusable.ID)],
+            },
+          });
+          if (delResp.setStaticRoute === undefined || Number(delResp.setStaticRoute) === 0) {
+            deletedCount++;
+          } else {
+            staleRoutes.push(reusable);
+          }
+        }
+
+        const addResp = await this.call<{ setStaticRoute?: number }>(['setStaticRoute'], {
+          setStaticRoute: {
+            type: 'add',
+            data: {
+              staticRouteNet: item.ip,
+              staticRouteMask: '255.255.255.255',
+              staticRouteGateway: item.gateway,
+              staticRouteWAN: item.wanName,
+            },
+          },
+        });
+        if (addResp.setStaticRoute !== undefined && Number(addResp.setStaticRoute) !== 0) {
+          log.warn('router: failed to add /32 cross-WAN hairpin static route', {
+            ip: item.ip,
+            ownerWan: item.wanId,
+            egressWan: item.wanName,
+            gateway: item.gateway,
+            code: addResp.setStaticRoute,
+          });
+        } else {
+          updatedCount++;
+          activeTargets[item.wanId] = item.ip;
+        }
+      }
+
+      for (const stale of staleRoutes) {
+        const delResp = await this.call<{ setStaticRoute?: number }>(['setStaticRoute'], {
+          setStaticRoute: {
+            type: 'delete',
+            data: [Number(stale.ID)],
+          },
+        });
+        if (delResp.setStaticRoute !== undefined && Number(delResp.setStaticRoute) !== 0) {
+          log.warn('router: failed to delete stale /32 cross-WAN hairpin static route', {
+            id: stale.ID,
+            ip: stale.staticRouteNet,
+            code: delResp.setStaticRoute,
+          });
+        } else {
+          deletedCount++;
+        }
+      }
+
+      if (updatedCount > 0 || deletedCount > 0) {
+        log.info('router: synced /32 cross-WAN hairpin static routes', {
+          updatedCount,
+          deletedCount,
+          routes: activeTargets,
+        });
+      }
+      return { ok: true, updatedCount, deletedCount, activeTargets };
+    });
+  }
+
+  /**
    * Read Tenda W30E TCP/UDP port mapping rules (`controlers/portMapping.js`).
-   * Note firmware field typo `porMappingtInternal` and 0-based `portMappingWan` (`0` = WAN1, `1` = WAN2).
+   * Note firmware field typo `porMappingtInternal` and 0-based `portMappingWan` (`0` = WAN1, `1` = WAN2, `2` = WAN3, ...).
    */
   async getPortMappings(opts?: { throwOnError?: boolean }): Promise<RouterPortMappingRule[]> {
     try {
@@ -1063,16 +1303,19 @@ export class RouterClient {
   }
 
   /**
-   * Configure SSH-only TCP Port Mapping on both `WAN1` (`portMappingWan: 0`) and `WAN2` (`portMappingWan: 1`)
-   * while strictly disabling Tenda `DMZ` (`dmzEn: false`) so no non-SSH ports on the Mac are exposed.
-   * Automatically falls back to `fallbackInternalPortWan2` (`2222`) on `WAN2` if the router rejects
-   * duplicate internal port `22` across two rules for the same LAN IP.
+   * Configure SSH-only TCP Port Mapping dynamically across all active WANs (`portMappingWan: wanId - 1`)
+   * while strictly disabling Tenda `DMZ` (`dmzEn: false`) so no non-SSH ports on the host are exposed.
+   * Uses dedicated symmetric LAN VIPs (`.241` WAN1, `.242` WAN2, `.243` WAN3, ...) when provided, and
+   * automatically falls back to per-WAN local relay internal ports (`2222`, `2223`, `2224`, ...) if the
+   * router rejects duplicate internal port `22` across multiple rules targeting the same LAN IP.
    */
   async configureSshPortMapping(opts: {
     enabled: boolean;
     targetIp: string;
     wan1TargetIp?: string;
     wan2TargetIp?: string;
+    wanTargetIps?: Record<number, string>;
+    wanIds?: number[];
     externalPort: number;
     internalPortWan1?: number;
     fallbackInternalPortWan2?: number;
@@ -1083,47 +1326,96 @@ export class RouterClient {
     dmzDisabled: boolean;
     wan1Rule: RouterPortMappingRule | null;
     wan2Rule: RouterPortMappingRule | null;
+    wanRules: Record<number, RouterPortMappingRule | null>;
     usedFallbackPortWan2: boolean;
+    usedFallbackPorts: Record<number, number>;
   }> {
     const ip = opts.targetIp.trim();
-    const wan1Ip = (opts.wan1TargetIp ?? ip).trim();
-    const wan2Ip = (opts.wan2TargetIp ?? ip).trim();
-    const prefix = isValidLanIpv4(ip) ? ip.split('.').slice(0, 3).join('.') : null;
-    const defaultWan1Vip = prefix ? `${prefix}.241` : wan1Ip;
-    const defaultWan2Vip = prefix ? `${prefix}.242` : wan2Ip;
-
-    if (isValidLanIpv4(ip) && isValidLanIpv4(wan1Ip) && isValidLanIpv4(wan2Ip)) {
-      if (opts.enabled) {
-        if (wan1Ip !== ip) {
-          const b1 = await this.setDeviceWanBinding({ ip: wan1Ip, groupName: 'ssh_wan1', wanPort: 'WAN1' });
-          if (!b1.ok) {
-            log.warn('router: failed to pin SSH WAN1 VIP binding', { ip: wan1Ip, code: b1.code, error: b1.error });
-          }
+    const resolveTargetWanIds = async (): Promise<number[]> => {
+      if (opts.wanIds && opts.wanIds.length > 0) {
+        return [...new Set(opts.wanIds.filter((id) => Number.isInteger(id) && id >= 1 && id <= MAX_DYNAMIC_WAN_PORTS))].sort(
+          (a, b) => a - b,
+        );
+      }
+      try {
+        const wanInfoResp = await this.call<{ getWanInfo?: Array<Record<string, unknown>> }>(
+          ['getWanInfo'],
+          { getWanInfo: '' },
+        );
+        const ports = normalizeWanPorts(wanInfoResp.getWanInfo, parseFluxString);
+        const connectedIds = ports
+          .filter((p) => p.status === 'wired' || p.status === 'connected')
+          .map((p) => p.wanId)
+          .filter((id) => Number.isInteger(id) && id >= 1 && id <= MAX_DYNAMIC_WAN_PORTS);
+        if (connectedIds.length > 0) {
+          return [...new Set(connectedIds)].sort((a, b) => a - b);
         }
-        if (wan2Ip !== ip) {
-          const b2 = await this.setDeviceWanBinding({ ip: wan2Ip, groupName: 'ssh_wan2', wanPort: 'WAN2' });
-          if (!b2.ok) {
-            log.warn('router: failed to pin SSH WAN2 VIP binding', { ip: wan2Ip, code: b2.code, error: b2.error });
+        const allIds = ports
+          .map((p) => p.wanId)
+          .filter((id) => Number.isInteger(id) && id >= 1 && id <= MAX_DYNAMIC_WAN_PORTS);
+        if (allIds.length > 0) {
+          return [...new Set(allIds)].sort((a, b) => a - b);
+        }
+      } catch {
+        // Fallback below if getWanInfo is temporarily unavailable
+      }
+      return [1, 2];
+    };
+
+    const targetWanIds = await resolveTargetWanIds();
+    const targetIpByWan = new Map<number, string>();
+    for (const wanId of targetWanIds) {
+      const explicit =
+        opts.wanTargetIps?.[wanId] ??
+        (wanId === 1 ? opts.wan1TargetIp : wanId === 2 ? opts.wan2TargetIp : undefined);
+      targetIpByWan.set(wanId, (explicit ?? ip).trim());
+    }
+
+    const allTargetIpsValid =
+      isValidLanIpv4(ip) && [...targetIpByWan.values()].every((candidate) => isValidLanIpv4(candidate));
+
+    if (allTargetIpsValid) {
+      if (opts.enabled) {
+        for (const wanId of targetWanIds) {
+          const wanTargetIp = targetIpByWan.get(wanId) ?? ip;
+          if (wanTargetIp !== ip) {
+            const b = await this.setDeviceWanBinding({
+              ip: wanTargetIp,
+              groupName: `ssh_wan${wanId}`,
+              wanPort: `WAN${wanId}`,
+            });
+            if (!b.ok) {
+              log.warn(`router: failed to pin SSH WAN${wanId} VIP binding`, {
+                ip: wanTargetIp,
+                code: b.code,
+                error: b.error,
+              });
+            }
           }
         }
       } else {
-        if (wan1Ip !== ip || defaultWan1Vip !== ip) {
-          const u1 = await this.setDeviceWanBinding({ ip: wan1Ip !== ip ? wan1Ip : defaultWan1Vip, wanPort: 'auto' });
-          if (!u1.ok) {
-            log.warn('router: failed to clear SSH WAN1 VIP binding', { ip: wan1Ip, code: u1.code, error: u1.error });
-          }
+        const ipsToClear = new Set<string>();
+        for (const wanId of targetWanIds) {
+          const wanTargetIp = targetIpByWan.get(wanId) ?? ip;
+          const defaultVip = sshVipForWan(ip, wanId);
+          if (wanTargetIp !== ip) ipsToClear.add(wanTargetIp);
+          if (defaultVip !== ip) ipsToClear.add(defaultVip);
         }
-        if (wan2Ip !== ip || defaultWan2Vip !== ip) {
-          const u2 = await this.setDeviceWanBinding({ ip: wan2Ip !== ip ? wan2Ip : defaultWan2Vip, wanPort: 'auto' });
-          if (!u2.ok) {
-            log.warn('router: failed to clear SSH WAN2 VIP binding', { ip: wan2Ip, code: u2.code, error: u2.error });
+        for (const clearIp of ipsToClear) {
+          const u = await this.setDeviceWanBinding({ ip: clearIp, wanPort: 'auto' });
+          if (!u.ok) {
+            log.warn('router: failed to clear SSH WAN VIP binding', {
+              ip: clearIp,
+              code: u.code,
+              error: u.error,
+            });
           }
         }
       }
     }
 
     return this.enqueueMutation(async () => {
-      if (!isValidLanIpv4(ip) || !isValidLanIpv4(wan1Ip) || !isValidLanIpv4(wan2Ip)) {
+      if (!allTargetIpsValid) {
         return {
           ok: false,
           code: 'INVALID_LAN_IP',
@@ -1131,7 +1423,9 @@ export class RouterClient {
           dmzDisabled: false,
           wan1Rule: null,
           wan2Rule: null,
+          wanRules: {},
           usedFallbackPortWan2: false,
+          usedFallbackPorts: {},
         };
       }
       const extPort = Number(opts.externalPort);
@@ -1143,14 +1437,23 @@ export class RouterClient {
           dmzDisabled: false,
           wan1Rule: null,
           wan2Rule: null,
+          wanRules: {},
           usedFallbackPortWan2: false,
+          usedFallbackPorts: {},
         };
       }
 
       const intWan1 = opts.internalPortWan1 ?? DEFAULT_SSH_INTERNAL_PORT;
       const fallbackWan2 = opts.fallbackInternalPortWan2 ?? FALLBACK_SSH_WAN2_INTERNAL_PORT;
-      const sshInternalPorts = new Set([intWan1, fallbackWan2]);
-      const managedSshIps = new Set([ip, wan1Ip, wan2Ip, defaultWan1Vip, defaultWan2Vip]);
+      const sshInternalPorts = new Set<number>([intWan1, fallbackWan2]);
+      const managedSshIps = new Set<string>([ip]);
+      for (let wanId = 1; wanId <= MAX_DYNAMIC_WAN_PORTS; wanId++) {
+        sshInternalPorts.add(fallbackSshInternalPortForWan(wanId, fallbackWan2));
+        managedSshIps.add(sshVipForWan(ip, wanId));
+      }
+      for (const candidate of targetIpByWan.values()) {
+        managedSshIps.add(candidate);
+      }
 
       const initial = await this.call<{
         getDMZ?: Array<Record<string, unknown>>;
@@ -1160,7 +1463,7 @@ export class RouterClient {
         { getDMZ: '', getPortMapping: '' },
       );
 
-      // Security invariant: never leave Tenda DMZ enabled (DMZ exposes all 65,535 ports on the Mac).
+      // Security invariant: never leave Tenda DMZ enabled (DMZ exposes all 65,535 ports on the host).
       let dmzDisabled = true;
       const dmzList = Array.isArray(initial.getDMZ) ? initial.getDMZ : [];
       if (dmzList.some((d) => d.dmzEn === true)) {
@@ -1175,10 +1478,10 @@ export class RouterClient {
         log.info('router: ensured Tenda DMZ is OFF so only SSH port mapping is exposed', { dmzDisabled });
       }
 
-      const rawList = Array.isArray(initial.getPortMapping) ? initial.getPortMapping : [];
+      let rawSnapshot = Array.isArray(initial.getPortMapping) ? initial.getPortMapping : [];
 
       if (!opts.enabled) {
-        for (const pm of rawList) {
+        for (const pm of rawSnapshot) {
           const pmIp = String(pm.portMappingServer ?? '').trim();
           const pmInt = Number(pm.porMappingtInternal ?? pm.portMappingInternal ?? 0);
           if (managedSshIps.has(pmIp) && sshInternalPorts.has(pmInt) && pm.portMappingEn === true) {
@@ -1196,12 +1499,14 @@ export class RouterClient {
           dmzDisabled,
           wan1Rule: null,
           wan2Rule: null,
+          wanRules: {},
           usedFallbackPortWan2: false,
+          usedFallbackPorts: {},
         };
       }
 
       const upsertWanRule = async (
-        wanZeroIdx: 0 | 1,
+        wanZeroIdx: number,
         serverIp: string,
         internalPort: number,
         snapshot: Array<Record<string, unknown>>,
@@ -1267,74 +1572,101 @@ export class RouterClient {
         return addResp.setPortMapping === undefined || Number(addResp.setPortMapping) === 0;
       };
 
-      const wan1Ok = await upsertWanRule(0, wan1Ip, intWan1, rawList);
-      if (!wan1Ok) {
-        return {
-          ok: false,
-          code: 'ROUTER_REJECTED_WAN1_PORT_MAP',
-          error: `Router rejected SSH port mapping on WAN1 (${extPort} -> ${wan1Ip}:${intWan1}).`,
-          dmzDisabled,
-          wan1Rule: null,
-          wan2Rule: null,
-          usedFallbackPortWan2: false,
-        };
-      }
+      const wanRules: Record<number, RouterPortMappingRule | null> = {};
+      const usedFallbackPorts: Record<number, number> = {};
+      let finalMappings: RouterPortMappingRule[] = [];
 
-      const afterWan1 = await this.call<{ getPortMapping?: Array<Record<string, unknown>> }>(
-        ['getPortMapping'],
-        { getPortMapping: '' },
-      );
-      const listAfterWan1 = Array.isArray(afterWan1.getPortMapping) ? afterWan1.getPortMapping : [];
+      for (let i = 0; i < targetWanIds.length; i++) {
+        const wanId = targetWanIds[i]!;
+        const wanTargetIp = targetIpByWan.get(wanId) ?? ip;
+        const wanZeroIdx = wanId - 1;
 
-      let usedFallbackPortWan2 = false;
-      const wan2DirectOk = await upsertWanRule(1, wan2Ip, intWan1, listAfterWan1);
-      let finalMappings = await this.getPortMappings();
-      let wan2Rule =
-        finalMappings.find(
-          (m) =>
-            m.wanId === 2 &&
-            m.serverIp === wan2Ip &&
-            m.externalPort === extPort &&
-            m.internalPort === intWan1 &&
-            m.protocol === 1 &&
-            m.enabled,
-        ) ?? null;
+        if (i > 0) {
+          const refreshed = await this.call<{ getPortMapping?: Array<Record<string, unknown>> }>(
+            ['getPortMapping'],
+            { getPortMapping: '' },
+          );
+          rawSnapshot = Array.isArray(refreshed.getPortMapping) ? refreshed.getPortMapping : [];
+        }
 
-      if (!wan2DirectOk || !wan2Rule) {
-        const afterAttempt = await this.call<{ getPortMapping?: Array<Record<string, unknown>> }>(
-          ['getPortMapping'],
-          { getPortMapping: '' },
-        );
-        const listAfterAttempt = Array.isArray(afterAttempt.getPortMapping) ? afterAttempt.getPortMapping : [];
-        const fallbackOk = await upsertWanRule(1, wan2Ip, fallbackWan2, listAfterAttempt);
-        usedFallbackPortWan2 = fallbackOk;
+        const directOk = await upsertWanRule(wanZeroIdx, wanTargetIp, intWan1, rawSnapshot);
+        if (wanId === 1 && !directOk) {
+          return {
+            ok: false,
+            code: 'ROUTER_REJECTED_WAN1_PORT_MAP',
+            error: `Router rejected SSH port mapping on WAN1 (${extPort} -> ${wanTargetIp}:${intWan1}).`,
+            dmzDisabled,
+            wan1Rule: null,
+            wan2Rule: null,
+            wanRules: {},
+            usedFallbackPortWan2: false,
+            usedFallbackPorts: {},
+          };
+        }
+
         finalMappings = await this.getPortMappings();
-        wan2Rule =
+        let matched =
           finalMappings.find(
             (m) =>
-              m.wanId === 2 &&
-              m.serverIp === wan2Ip &&
+              m.wanId === wanId &&
+              m.serverIp === wanTargetIp &&
               m.externalPort === extPort &&
-              m.internalPort === fallbackWan2 &&
+              m.internalPort === intWan1 &&
               m.protocol === 1 &&
               m.enabled,
           ) ?? null;
+
+        if (wanId > 1 && (!directOk || !matched)) {
+          const fallbackPort = fallbackSshInternalPortForWan(wanId, fallbackWan2);
+          const afterAttempt = await this.call<{ getPortMapping?: Array<Record<string, unknown>> }>(
+            ['getPortMapping'],
+            { getPortMapping: '' },
+          );
+          const listAfterAttempt = Array.isArray(afterAttempt.getPortMapping) ? afterAttempt.getPortMapping : [];
+          const fallbackOk = await upsertWanRule(wanZeroIdx, wanTargetIp, fallbackPort, listAfterAttempt);
+          if (fallbackOk) {
+            usedFallbackPorts[wanId] = fallbackPort;
+          }
+          finalMappings = await this.getPortMappings();
+          matched =
+            finalMappings.find(
+              (m) =>
+                m.wanId === wanId &&
+                m.serverIp === wanTargetIp &&
+                m.externalPort === extPort &&
+                m.internalPort === fallbackPort &&
+                m.protocol === 1 &&
+                m.enabled,
+            ) ?? null;
+        }
+
+        wanRules[wanId] = matched;
       }
 
-      const wan1Rule =
-        finalMappings.find(
-          (m) =>
-            m.wanId === 1 &&
-            m.serverIp === wan1Ip &&
-            m.externalPort === extPort &&
-            m.internalPort === intWan1 &&
-            m.protocol === 1 &&
-            m.enabled,
-        ) ?? null;
+      // Re-resolve final matched rules from latest router table in case earlier IDs were edited
+      const latestMappings = finalMappings.length > 0 ? finalMappings : await this.getPortMappings();
+      for (const wanId of targetWanIds) {
+        const wanTargetIp = targetIpByWan.get(wanId) ?? ip;
+        const expectedInternal = usedFallbackPorts[wanId] ?? intWan1;
+        wanRules[wanId] =
+          latestMappings.find(
+            (m) =>
+              m.wanId === wanId &&
+              m.serverIp === wanTargetIp &&
+              m.externalPort === extPort &&
+              m.internalPort === expectedInternal &&
+              m.protocol === 1 &&
+              m.enabled,
+          ) ?? wanRules[wanId] ?? null;
+      }
 
-      // Disable any leftover SSH rules on `ip`/VIPs that do not match the active WAN1/WAN2 rule IDs
-      const keepIds = new Set([wan1Rule?.id, wan2Rule?.id].filter((v): v is number => typeof v === 'number'));
-      for (const m of finalMappings) {
+      // Disable any leftover SSH rules on `ip`/VIPs that do not match the active WAN rule IDs
+      const keepIds = new Set(
+        Object.values(wanRules)
+          .map((r) => r?.id)
+          .filter((v): v is number => typeof v === 'number'),
+      );
+      for (const m of latestMappings) {
         if (managedSshIps.has(m.serverIp) && sshInternalPorts.has(m.internalPort) && m.enabled && !keepIds.has(m.id)) {
           await this.call(['setPortMapping'], {
             setPortMapping: { type: 'switch', data: { ID: m.id, portMappingEn: false } },
@@ -1342,20 +1674,26 @@ export class RouterClient {
         }
       }
 
-      log.info('router: configured Dual-WAN SSH TCP port mapping', {
+      const wan1Rule = wanRules[1] ?? null;
+      const wan2Rule = wanRules[2] ?? null;
+      const usedFallbackPortWan2 = Boolean(usedFallbackPorts[2]);
+
+      log.info('router: configured Multi-WAN SSH TCP port mapping', {
         targetIp: ip,
         externalPort: extPort,
-        wan1Rule,
-        wan2Rule,
-        usedFallbackPortWan2,
+        wanIds: targetWanIds,
+        wanRules,
+        usedFallbackPorts,
       });
 
       return {
-        ok: Boolean(wan1Rule),
+        ok: Boolean(wan1Rule || Object.values(wanRules).some(Boolean)),
         dmzDisabled,
         wan1Rule,
         wan2Rule,
+        wanRules,
         usedFallbackPortWan2,
+        usedFallbackPorts,
       };
     });
   }

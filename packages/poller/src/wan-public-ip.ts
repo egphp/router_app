@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import { execFile } from 'node:child_process';
 import dns from 'node:dns';
 import fs from 'node:fs';
@@ -11,20 +12,69 @@ import type { RouterClient } from './router-client.js';
 import { isValidLanIpv4 } from './traffic-control.js';
 import { log } from './logger.js';
 
-export const WAN1_PROBE_ENDPOINTS = {
+export interface WanProbeEndpoints {
+  readonly httpsIp: string;
+  readonly dnsIp: string;
+}
+
+export const WAN1_PROBE_ENDPOINTS: WanProbeEndpoints = {
   httpsIp: '1.1.1.2',
   dnsIp: '216.239.32.10',
 } as const;
 
-export const WAN2_PROBE_ENDPOINTS = {
+export const WAN2_PROBE_ENDPOINTS: WanProbeEndpoints = {
   httpsIp: '1.0.0.2',
   dnsIp: '216.239.34.10',
 } as const;
+
+export const WAN3_PROBE_ENDPOINTS: WanProbeEndpoints = {
+  httpsIp: '1.1.1.3',
+  dnsIp: '216.239.36.10',
+} as const;
+
+export const WAN4_PROBE_ENDPOINTS: WanProbeEndpoints = {
+  httpsIp: '1.0.0.3',
+  dnsIp: '216.239.38.10',
+} as const;
+
+export const WAN_PROBE_ENDPOINTS: Readonly<Record<number, WanProbeEndpoints>> = {
+  1: WAN1_PROBE_ENDPOINTS,
+  2: WAN2_PROBE_ENDPOINTS,
+  3: WAN3_PROBE_ENDPOINTS,
+  4: WAN4_PROBE_ENDPOINTS,
+};
+
+export const MAX_DYNAMIC_WAN_PORTS = 8;
+
+export function getWanProbeEndpoints(wanId: number): WanProbeEndpoints | null {
+  return WAN_PROBE_ENDPOINTS[wanId] ?? null;
+}
 
 export const DEFAULT_SSH_EXTERNAL_PORT = 22222;
 export const DEFAULT_SSH_INTERNAL_PORT = 22;
 export const FALLBACK_SSH_WAN2_INTERNAL_PORT = 2222;
 export const DEFAULT_DDNS_REVERIFY_MS = 15 * 60 * 1000;
+
+export function fallbackSshInternalPortForWan(wanId: number, wan2Fallback = FALLBACK_SSH_WAN2_INTERNAL_PORT): number {
+  if (wanId <= 1) return DEFAULT_SSH_INTERNAL_PORT;
+  if (wanId === 2) return wan2Fallback;
+  return 2220 + wanId;
+}
+
+export function isSshWanVipAddress(ip: string): boolean {
+  if (!net.isIPv4(ip)) return false;
+  const lastOctet = Number(ip.split('.')[3]);
+  return Number.isInteger(lastOctet) && lastOctet >= 241 && lastOctet <= 240 + MAX_DYNAMIC_WAN_PORTS;
+}
+
+export function sshVipForWan(targetIp: string, wanId: number): string {
+  const ip = targetIp.trim();
+  if (!isValidLanIpv4(ip) || !Number.isInteger(wanId) || wanId < 1 || wanId > MAX_DYNAMIC_WAN_PORTS) {
+    return ip;
+  }
+  const prefix = ip.split('.').slice(0, 3).join('.');
+  return `${prefix}.${240 + wanId}`;
+}
 
 export interface CloudflareDdnsConfig {
   enabled: boolean;
@@ -35,6 +85,14 @@ export interface CloudflareDdnsConfig {
   remoteScript: string;
   wan1Fqdn: string;
   wan2Fqdn: string;
+  /** Dynamic 1-based WAN ID -> configured FQDN (includes WAN1, WAN2, WAN3, WAN4, ...). */
+  wanFqdns?: Record<number, string>;
+  /** Base domain for auto-creating subdomains when new WANs (e.g. WAN3/WAN4) appear. */
+  baseDomain?: string;
+  /** Auto-generate & pin `w{N}-<slug>.<baseDomain>` for any newly discovered WAN without a configured FQDN. Default true. */
+  autoCreateSubdomains?: boolean;
+  /** Optional external JSON config file path to persist newly auto-created WAN FQDNs. */
+  configFilePath?: string;
   allowFqdnChange?: boolean;
 }
 
@@ -49,6 +107,7 @@ export interface CloudflareDdnsWanOutcome {
   fqdn: string;
   ok: boolean;
   skipped: boolean;
+  autoCreated?: boolean;
   error?: string;
 }
 
@@ -56,12 +115,43 @@ const VALID_FQDN_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z
 const VALID_ZONE_ID_RE = /^[a-zA-Z0-9_-]{4,64}$/;
 const VALID_SSH_HOST_RE = /^[a-zA-Z0-9._-]{1,128}$/;
 const VALID_REMOTE_SCRIPT_RE = /^\/[a-zA-Z0-9._/-]{1,256}$/;
+const DDNS_SLUG_ALPHABET = 'abcdefghijklmnopqrstuvwxyz0123456789';
+const KV_WAN_DDNS_FQDN_PREFIX = 'wan.ddns_fqdn.';
 
 export function normalizeDdnsFqdn(raw: unknown): string {
   if (typeof raw !== 'string') return '';
   const cleaned = raw.trim().replace(/\.+$/, '').toLowerCase();
   if (!cleaned || cleaned.length > 253) return '';
   return VALID_FQDN_RE.test(cleaned) ? cleaned : '';
+}
+
+export function inferDdnsBaseDomain(fqdns: Iterable<string>): string {
+  for (const raw of fqdns) {
+    const fqdn = normalizeDdnsFqdn(raw);
+    if (!fqdn) continue;
+    const dotIdx = fqdn.indexOf('.');
+    if (dotIdx <= 0) continue;
+    const parent = fqdn.slice(dotIdx + 1);
+    if (VALID_FQDN_RE.test(parent)) return parent;
+  }
+  return '';
+}
+
+export function generateWanDdnsFqdn(wanId: number, baseDomain: string): string {
+  const cleanBase = normalizeDdnsFqdn(baseDomain);
+  if (!cleanBase || !Number.isInteger(wanId) || wanId < 1 || wanId > MAX_DYNAMIC_WAN_PORTS) {
+    return '';
+  }
+  let slug = '';
+  while (slug.length < 10) {
+    const bytes = crypto.randomBytes(16);
+    for (const b of bytes) {
+      if (b >= 252) continue; // 252 = 7 * 36 -> uniform distribution
+      slug += DDNS_SLUG_ALPHABET[b % 36];
+      if (slug.length === 10) break;
+    }
+  }
+  return `w${wanId}-${slug}.${cleanBase}`;
 }
 
 export function defaultCloudflareDdnsFilePath(): string {
@@ -88,6 +178,9 @@ export function loadCloudflareDdnsConfigFromEnv(
       remoteScript: '',
       wan1Fqdn: '',
       wan2Fqdn: '',
+      wanFqdns: {},
+      baseDomain: '',
+      autoCreateSubdomains: true,
     };
   }
 
@@ -96,42 +189,59 @@ export function loadCloudflareDdnsConfigFromEnv(
       ? filePath
       : env.TENDA_CLOUDFLARE_DDNS_FILE || (env === process.env ? defaultCloudflareDdnsFilePath() : '');
 
-  let fileJson: Partial<{
-    apiToken: string;
-    zoneId: string;
-    sshHost: string;
-    remoteScript: string;
-    wan1Fqdn: string;
-    wan2Fqdn: string;
-    allowFqdnChange: boolean;
-  }> = {};
+  let fileJson: Record<string, unknown> = {};
+  let loadedFromFile = false;
   if (resolvedFile) {
     try {
       const raw = fs.readFileSync(resolvedFile, 'utf8');
       const parsed = JSON.parse(raw);
       if (parsed && typeof parsed === 'object') {
-        fileJson = parsed;
+        fileJson = parsed as Record<string, unknown>;
+        loadedFromFile = true;
       }
     } catch {
       // File is optional (e.g. absent on PPETO or secondary instances)
     }
   }
 
-  const apiToken = (env.CF_API_TOKEN ?? fileJson.apiToken ?? '').trim();
-  const zoneId = (env.CF_ZONE_ID ?? fileJson.zoneId ?? '').trim();
-  const rawSshHost = (env.CF_DDNS_SSH_HOST ?? fileJson.sshHost ?? '').trim();
-  const rawRemoteScript = (env.CF_DDNS_REMOTE_SCRIPT ?? fileJson.remoteScript ?? '').trim();
+  const apiToken = String(env.CF_API_TOKEN ?? fileJson.apiToken ?? '').trim();
+  const zoneId = String(env.CF_ZONE_ID ?? fileJson.zoneId ?? '').trim();
+  const rawSshHost = String(env.CF_DDNS_SSH_HOST ?? fileJson.sshHost ?? '').trim();
+  const rawRemoteScript = String(env.CF_DDNS_REMOTE_SCRIPT ?? fileJson.remoteScript ?? '').trim();
   const sshHost = VALID_SSH_HOST_RE.test(rawSshHost) ? rawSshHost : '';
   const remoteScript = VALID_REMOTE_SCRIPT_RE.test(rawRemoteScript) ? rawRemoteScript : '';
-  const wan1Fqdn = normalizeDdnsFqdn(env.CF_DDNS_WAN1_FQDN ?? fileJson.wan1Fqdn);
-  const wan2Fqdn = normalizeDdnsFqdn(env.CF_DDNS_WAN2_FQDN ?? fileJson.wan2Fqdn);
+
+  const wanFqdns: Record<number, string> = {};
+  const fileWanMap =
+    fileJson.wanFqdns && typeof fileJson.wanFqdns === 'object'
+      ? (fileJson.wanFqdns as Record<string, unknown>)
+      : {};
+  for (let wanId = 1; wanId <= MAX_DYNAMIC_WAN_PORTS; wanId++) {
+    const envVal = env[`CF_DDNS_WAN${wanId}_FQDN`];
+    const fileFlatVal = fileJson[`wan${wanId}Fqdn`];
+    const fileMapVal = fileWanMap[String(wanId)];
+    const fqdn = normalizeDdnsFqdn(envVal ?? fileFlatVal ?? fileMapVal);
+    if (fqdn) wanFqdns[wanId] = fqdn;
+  }
+
+  const wan1Fqdn = wanFqdns[1] ?? '';
+  const wan2Fqdn = wanFqdns[2] ?? '';
+  const explicitBaseDomain = normalizeDdnsFqdn(env.CF_DDNS_BASE_DOMAIN ?? fileJson.baseDomain);
+  const baseDomain = explicitBaseDomain || inferDdnsBaseDomain(Object.values(wanFqdns));
+  const autoCreateSubdomains =
+    env.CF_DDNS_AUTO_CREATE === '0' ||
+    env.CF_DDNS_AUTO_CREATE === 'false' ||
+    fileJson.autoCreateSubdomains === false
+      ? false
+      : true;
   const allowFqdnChange =
     env.CF_DDNS_ALLOW_FQDN_CHANGE === '1' ||
     env.CF_DDNS_ALLOW_FQDN_CHANGE === 'true' ||
     fileJson.allowFqdnChange === true;
+  const configFilePath = loadedFromFile ? resolvedFile : '';
 
-  const hasFqdn = wan1Fqdn.length > 0 || wan2Fqdn.length > 0;
-  if (hasFqdn && sshHost && remoteScript) {
+  const hasTargetDomain = Object.keys(wanFqdns).length > 0 || baseDomain.length > 0;
+  if (hasTargetDomain && sshHost && remoteScript) {
     return {
       enabled: true,
       mode: 'ssh-relay',
@@ -141,11 +251,15 @@ export function loadCloudflareDdnsConfigFromEnv(
       remoteScript,
       wan1Fqdn,
       wan2Fqdn,
+      wanFqdns,
+      baseDomain,
+      autoCreateSubdomains,
+      configFilePath,
       allowFqdnChange,
     };
   }
 
-  if (hasFqdn && apiToken.length > 0 && VALID_ZONE_ID_RE.test(zoneId)) {
+  if (hasTargetDomain && apiToken.length > 0 && VALID_ZONE_ID_RE.test(zoneId)) {
     return {
       enabled: true,
       mode: 'direct-api',
@@ -155,6 +269,10 @@ export function loadCloudflareDdnsConfigFromEnv(
       remoteScript: '',
       wan1Fqdn,
       wan2Fqdn,
+      wanFqdns,
+      baseDomain,
+      autoCreateSubdomains,
+      configFilePath,
       allowFqdnChange,
     };
   }
@@ -168,8 +286,20 @@ export function loadCloudflareDdnsConfigFromEnv(
     remoteScript: '',
     wan1Fqdn,
     wan2Fqdn,
+    wanFqdns,
+    baseDomain,
+    autoCreateSubdomains,
+    configFilePath,
     allowFqdnChange,
   };
+}
+
+export function cleanSshStderr(stderr: string): string {
+  return String(stderr ?? '')
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line && !/^Ubuntu\s+\d+(?:\.\d+)*\s+LTS$/i.test(line))
+    .join(' | ');
 }
 
 export function execSshDdnsRelay(
@@ -181,8 +311,20 @@ export function execSshDdnsRelay(
   return new Promise((resolve) => {
     execFile(
       '/usr/bin/ssh',
-      ['-o', 'BatchMode=yes', '-o', 'ConnectTimeout=8', sshHost, '/usr/bin/php', remoteScript, fqdn, ip],
-      { timeout: 12_000, maxBuffer: 64 * 1024 },
+      [
+        '-o', 'BatchMode=yes',
+        '-o', 'LogLevel=ERROR',
+        '-o', 'ConnectTimeout=8',
+        '-o', 'ConnectionAttempts=2',
+        '-o', 'ServerAliveInterval=5',
+        '-o', 'ServerAliveCountMax=2',
+        sshHost,
+        '/usr/bin/php',
+        remoteScript,
+        fqdn,
+        ip,
+      ],
+      { timeout: 25_000, maxBuffer: 64 * 1024 },
       (err, stdout, stderr) => {
         const lines = String(stdout ?? '')
           .trim()
@@ -198,11 +340,21 @@ export function execSshDdnsRelay(
         } catch {
           // fall through
         }
+        const cleanedErr = cleanSshStderr(stderr);
         if (err) {
-          resolve({ ok: false, error: (stderr || err.message || 'SSH DDNS relay failed').trim() });
+          const detail =
+            cleanedErr ||
+            ((err as NodeJS.ErrnoException & { killed?: boolean }).killed
+              ? 'SSH DDNS relay timed out after 25s'
+              : err.message) ||
+            'SSH DDNS relay failed';
+          resolve({ ok: false, error: detail.trim() });
           return;
         }
-        resolve({ ok: false, error: 'Invalid JSON response from SSH DDNS relay' });
+        resolve({
+          ok: false,
+          error: cleanedErr || 'Invalid JSON response from SSH DDNS relay',
+        });
       },
     );
   });
@@ -223,6 +375,31 @@ const KV_SSH_ENABLED = 'router.ssh_access.enabled';
 const KV_SSH_TARGET_IP = 'router.ssh_access.target_ip';
 const KV_SSH_EXTERNAL_PORT = 'router.ssh_access.external_port';
 const KV_SSH_USER = 'router.ssh_access.ssh_user';
+const KV_WAN_HAIRPIN_IPS = 'wan.hairpin_route_ips';
+
+function readManagedHairpinIpsFromKv(db: Database.Database): string[] {
+  if (!hasTable(db, 'kv')) return [];
+  const row = db
+    .prepare(`SELECT value FROM kv WHERE key = ?`)
+    .get(KV_WAN_HAIRPIN_IPS) as { value: string } | undefined;
+  if (!row?.value) return [];
+  try {
+    const parsed = JSON.parse(row.value);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter((v): v is string => typeof v === 'string' && isValidPublicIpv4(v));
+  } catch {
+    return [];
+  }
+}
+
+function writeManagedHairpinIpsToKv(db: Database.Database, ips: string[]): void {
+  if (!hasTable(db, 'kv')) return;
+  const normalized = [...new Set(ips.filter((v) => isValidPublicIpv4(v)))].sort();
+  db.prepare(`
+    INSERT INTO kv (key, value) VALUES (?, ?)
+    ON CONFLICT(key) DO UPDATE SET value = excluded.value
+  `).run(KV_WAN_HAIRPIN_IPS, JSON.stringify(normalized));
+}
 
 export interface SshAccessConfig {
   enabled: boolean;
@@ -338,8 +515,8 @@ export function detectLocalLanIpv4(routerHost?: string): string | null {
     if (!entries) continue;
     for (const addr of entries) {
       if (addr.internal || addr.family !== 'IPv4') continue;
-      // Skip /32 secondary VIP aliases (.241/.242 symmetric SSH VIPs) when detecting primary LAN IP
-      if (addr.netmask === '255.255.255.255' || addr.address.endsWith('.241') || addr.address.endsWith('.242')) continue;
+      // Skip /32 secondary VIP aliases (.241..248 symmetric SSH VIPs) when detecting primary LAN IP
+      if (addr.netmask === '255.255.255.255' || isSshWanVipAddress(addr.address)) continue;
       if (!isValidLanIpv4(addr.address)) continue;
       if (prefix && addr.address.startsWith(prefix)) {
         return addr.address;
@@ -399,6 +576,58 @@ export function resolveSymmetricSshVips(
   };
 }
 
+export interface MultiWanSshVips extends SymmetricSshVips {
+  /** Per-WAN resolved target IP (dedicated `.240+wanId` VIP if bound locally, else primary `targetIp`). */
+  ipByWan: Record<number, string>;
+  /** Per-WAN expected VIP address (`<subnet>.240+wanId`). */
+  vipByWan: Record<number, string>;
+  /** WAN IDs whose dedicated symmetric VIP is currently active on the local host. */
+  activeVipWanIds: Set<number>;
+}
+
+/**
+ * Dynamic N-WAN symmetric SSH VIP resolver (`.241` = WAN1, `.242` = WAN2, `.243` = WAN3, `.244` = WAN4, ...).
+ * Evaluates each WAN independently so WAN1/WAN2 stay symmetric even before `.243`/`.244` are added, and
+ * WAN3/WAN4 automatically upgrade to symmetric VIP routing the moment their VIP alias appears on the host.
+ */
+export function resolveMultiWanSshVips(
+  targetIp: string,
+  wanIds: Iterable<number> = [1, 2],
+  localIps: Set<string> = listLocalIpv4Set(),
+): MultiWanSshVips {
+  const base = resolveSymmetricSshVips(targetIp, localIps);
+  const ip = targetIp.trim();
+  const ids = new Set<number>([1, 2]);
+  for (const id of wanIds) {
+    if (Number.isInteger(id) && id >= 1 && id <= MAX_DYNAMIC_WAN_PORTS) {
+      ids.add(id);
+    }
+  }
+
+  const ipByWan: Record<number, string> = {};
+  const vipByWan: Record<number, string> = {};
+  const activeVipWanIds = new Set<number>();
+  const hostHasPrimary = isValidLanIpv4(ip) && localIps.has(ip);
+
+  for (const id of ids) {
+    const vip = sshVipForWan(ip, id);
+    vipByWan[id] = vip;
+    if (hostHasPrimary && vip !== ip && localIps.has(vip)) {
+      ipByWan[id] = vip;
+      activeVipWanIds.add(id);
+    } else {
+      ipByWan[id] = ip;
+    }
+  }
+
+  return {
+    ...base,
+    ipByWan,
+    vipByWan,
+    activeVipWanIds,
+  };
+}
+
 export interface SshSelfHealBinding {
   ip: string;
   wanPort: string;
@@ -407,7 +636,7 @@ export interface SshSelfHealBinding {
 
 export interface EvaluateSshSelfHealInput {
   sshCfg: SshAccessConfig;
-  vips: SymmetricSshVips;
+  vips: SymmetricSshVips | MultiWanSshVips;
   mappings: RouterPortMappingRule[];
   wanBindings: SshSelfHealBinding[];
   wanRoutePolicy?: string | null;
@@ -415,10 +644,10 @@ export interface EvaluateSshSelfHealInput {
 }
 
 /**
- * Determine whether Dual-WAN SSH port mappings OR symmetric Multi-WAN VIP route rules
- * (`ssh_wan1` / `ssh_wan2`) are missing/disabled on the router and need self-healing.
+ * Determine whether Multi-WAN SSH port mappings OR symmetric Multi-WAN VIP route rules
+ * (`ssh_wan1`, `ssh_wan2`, `ssh_wan3`, ...) are missing/disabled on the router and need self-healing.
  * Only enforces rules for currently active WAN interfaces so temporary Single-WAN periods
- * do not spam failed writes, while healing immediately the moment WAN2 returns.
+ * do not spam failed writes, while healing immediately the moment WAN2/WAN3/WAN4 appears.
  */
 export function evaluateSshSelfHeal(input: EvaluateSshSelfHealInput): {
   needsRepair: boolean;
@@ -429,37 +658,48 @@ export function evaluateSshSelfHeal(input: EvaluateSshSelfHealInput): {
     return { needsRepair: false, reasons: [] };
   }
 
-  const active = input.activeWanIds && input.activeWanIds.size > 0
-    ? input.activeWanIds
-    : new Set<number>([1, 2]);
-  const wan1Active = active.has(1);
-  const wan2Active = active.has(2);
+  const active =
+    input.activeWanIds && input.activeWanIds.size > 0
+      ? [...input.activeWanIds].filter((id) => Number.isInteger(id) && id >= 1 && id <= MAX_DYNAMIC_WAN_PORTS).sort((a, b) => a - b)
+      : [1, 2];
+
+  const multiVips = 'ipByWan' in vips ? vips : null;
+  const resolveTargetForWan = (wanId: number): { targetIp: string; isSymmetricVip: boolean } => {
+    if (multiVips) {
+      const target = multiVips.ipByWan[wanId] ?? sshCfg.targetIp;
+      return { targetIp: target, isSymmetricVip: multiVips.activeVipWanIds.has(wanId) };
+    }
+    if (wanId === 1) return { targetIp: vips.wan1Ip, isSymmetricVip: vips.symmetricVipsActive };
+    if (wanId === 2) return { targetIp: vips.wan2Ip, isSymmetricVip: vips.symmetricVipsActive };
+    return { targetIp: sshCfg.targetIp, isSymmetricVip: false };
+  };
 
   const reasons: string[] = [];
+  let anyActiveSymmetricVip = false;
 
-  const hasWan1Map = mappings.some(
-    (m) => m.wanId === 1 && m.serverIp === vips.wan1Ip && m.externalPort === sshCfg.externalPort && m.enabled,
-  );
-  const hasWan2Map = mappings.some(
-    (m) => m.wanId === 2 && m.serverIp === vips.wan2Ip && m.externalPort === sshCfg.externalPort && m.enabled,
-  );
+  for (const wanId of active) {
+    const { targetIp, isSymmetricVip } = resolveTargetForWan(wanId);
+    const hasMap = mappings.some(
+      (m) => m.wanId === wanId && m.serverIp === targetIp && m.externalPort === sshCfg.externalPort && m.enabled,
+    );
+    if (!hasMap) reasons.push(`missing_wan${wanId}_port_mapping`);
+    if (isSymmetricVip) anyActiveSymmetricVip = true;
+  }
 
-  if (wan1Active && !hasWan1Map) reasons.push('missing_wan1_port_mapping');
-  if (wan2Active && !hasWan2Map) reasons.push('missing_wan2_port_mapping');
-
-  if (vips.symmetricVipsActive) {
+  if (anyActiveSymmetricVip) {
     const policy = (input.wanRoutePolicy ?? '').trim().toLowerCase();
     if (policy && policy !== 'custom') {
       reasons.push('wan_route_policy_not_custom');
     }
-    const hasWan1Pin = wanBindings.some(
-      (b) => b.ip === vips.wan1Ip && b.wanPort.trim().toUpperCase() === 'WAN1' && b.ruleEnabled,
-    );
-    const hasWan2Pin = wanBindings.some(
-      (b) => b.ip === vips.wan2Ip && b.wanPort.trim().toUpperCase() === 'WAN2' && b.ruleEnabled,
-    );
-    if (wan1Active && !hasWan1Pin) reasons.push('missing_wan1_route_binding');
-    if (wan2Active && !hasWan2Pin) reasons.push('missing_wan2_route_binding');
+    for (const wanId of active) {
+      const { targetIp, isSymmetricVip } = resolveTargetForWan(wanId);
+      if (!isSymmetricVip) continue;
+      const expectedWanName = `WAN${wanId}`;
+      const hasPin = wanBindings.some(
+        (b) => b.ip === targetIp && b.wanPort.trim().toUpperCase() === expectedWanName && b.ruleEnabled,
+      );
+      if (!hasPin) reasons.push(`missing_wan${wanId}_route_binding`);
+    }
   }
 
   return { needsRepair: reasons.length > 0, reasons };
@@ -599,6 +839,58 @@ export function syncPortMappingsToDb(
   txn();
 }
 
+function getConfiguredWanFqdn(cfg: CloudflareDdnsConfig, wanId: number): string {
+  const fromMap = cfg.wanFqdns?.[wanId];
+  if (fromMap) return normalizeDdnsFqdn(fromMap);
+  if (wanId === 1) return normalizeDdnsFqdn(cfg.wan1Fqdn);
+  if (wanId === 2) return normalizeDdnsFqdn(cfg.wan2Fqdn);
+  return '';
+}
+
+function readPinnedWanFqdnFromKv(db: Database.Database, wanId: number): string {
+  if (!hasTable(db, 'kv')) return '';
+  const row = db
+    .prepare(`SELECT value FROM kv WHERE key = ?`)
+    .get(`${KV_WAN_DDNS_FQDN_PREFIX}${wanId}`) as { value: string } | undefined;
+  return normalizeDdnsFqdn(row?.value);
+}
+
+function writePinnedWanFqdnToKv(db: Database.Database, wanId: number, fqdn: string): void {
+  if (!hasTable(db, 'kv') || !fqdn) return;
+  db.prepare(`
+    INSERT INTO kv (key, value) VALUES (?, ?)
+    ON CONFLICT(key) DO UPDATE SET value = excluded.value
+  `).run(`${KV_WAN_DDNS_FQDN_PREFIX}${wanId}`, fqdn);
+}
+
+function persistAutoCreatedFqdnsToFile(configFilePath: string, additions: Map<number, string>): void {
+  if (!configFilePath || additions.size === 0) return;
+  try {
+    if (!fs.existsSync(configFilePath)) return;
+    const raw = fs.readFileSync(configFilePath, 'utf8');
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return;
+    const next = { ...(parsed as Record<string, unknown>) };
+    let changed = false;
+    for (const [wanId, fqdn] of additions.entries()) {
+      const key = `wan${wanId}Fqdn`;
+      if (!normalizeDdnsFqdn(next[key])) {
+        next[key] = fqdn;
+        changed = true;
+      }
+    }
+    if (!changed) return;
+    const tmpPath = `${configFilePath}.tmp.${process.pid}.${Date.now()}`;
+    fs.writeFileSync(tmpPath, JSON.stringify(next, null, 2) + '\n', { encoding: 'utf8', mode: 0o600 });
+    fs.renameSync(tmpPath, configFilePath);
+    log.info('wan-ddns: persisted auto-created WAN subdomains to config file', {
+      wans: [...additions.keys()],
+    });
+  } catch (err) {
+    log.warn('wan-ddns: could not persist auto-created WAN subdomains to config file', String(err));
+  }
+}
+
 export interface SyncCloudflareWanDnsOptions {
   now?: number;
   force?: boolean;
@@ -661,47 +953,108 @@ export async function syncCloudflareWanDns(
     WHERE wan_id = @wan_id
   `);
 
-  const port1Row = ports.find((p) => p.wan_id === 1);
-  const port2Row = ports.find((p) => p.wan_id === 2);
-  const duplicateAcrossWans =
-    isValidPublicIpv4(port1Row?.public_ip) &&
-    isValidPublicIpv4(port2Row?.public_ip) &&
-    port1Row!.public_ip === port2Row!.public_ip;
+  const wanIdsByPublicIp = new Map<string, number[]>();
+  const portById = new Map(ports.map((p) => [p.wan_id, p]));
+  for (const p of ports) {
+    if (!isValidPublicIpv4(p.public_ip)) continue;
+    const list = wanIdsByPublicIp.get(p.public_ip) ?? [];
+    list.push(p.wan_id);
+    wanIdsByPublicIp.set(p.public_ip, list);
+  }
 
-  await Promise.all(
-    ports.map(async (port) => {
-      const targetFqdn = port.wan_id === 1 ? cfg.wan1Fqdn : port.wan_id === 2 ? cfg.wan2Fqdn : '';
-      if (!targetFqdn) return;
+  const effectiveBaseDomain =
+    normalizeDdnsFqdn(cfg.baseDomain) ||
+    inferDdnsBaseDomain([
+      cfg.wan1Fqdn,
+      cfg.wan2Fqdn,
+      ...Object.values(cfg.wanFqdns ?? {}),
+      ...ports.map((p) => p.ddns_fqdn ?? ''),
+    ]);
+  const autoCreateEnabled = cfg.autoCreateSubdomains !== false && effectiveBaseDomain.length > 0;
 
-      const pinnedFqdn = normalizeDdnsFqdn(port.ddns_fqdn);
-      if (pinnedFqdn && pinnedFqdn !== targetFqdn && !allowFqdnChange) {
-        const lockErr = `Pinned DDNS hostname locked to ${pinnedFqdn}; refusing unapproved change to ${targetFqdn}`;
+  // Resolve target FQDN per WAN synchronously first so newly auto-created subdomains are
+  // atomically persisted once (to SQLite kv, router_wan_ports, and optional JSON config file).
+  const resolvedTargets = new Map<number, { fqdn: string; autoCreated: boolean; blocked: boolean }>();
+  const newlyAutoCreated = new Map<number, string>();
+
+  for (const port of ports) {
+    const configuredFqdn = getConfiguredWanFqdn(cfg, port.wan_id);
+    const rowPinned = normalizeDdnsFqdn(port.ddns_fqdn);
+    const kvPinned = readPinnedWanFqdnFromKv(db, port.wan_id);
+    const pinnedFqdn = rowPinned || kvPinned;
+
+    if (configuredFqdn) {
+      if (pinnedFqdn && pinnedFqdn !== configuredFqdn && !allowFqdnChange) {
+        const lockErr = `Pinned DDNS hostname locked to ${pinnedFqdn}; refusing unapproved change to ${configuredFqdn}`;
         markPinnedLockErr.run({ wan_id: port.wan_id, err: lockErr });
         updated.set(port.wan_id, { fqdn: pinnedFqdn, ok: false, skipped: false, error: lockErr });
         log.warn('wan-ddns: blocked unapproved FQDN change', {
           wan: port.wan_name,
           pinnedFqdn,
-          attemptedFqdn: targetFqdn,
+          attemptedFqdn: configuredFqdn,
         });
-        return;
+        resolvedTargets.set(port.wan_id, { fqdn: pinnedFqdn, autoCreated: false, blocked: true });
+        continue;
       }
+      resolvedTargets.set(port.wan_id, { fqdn: configuredFqdn, autoCreated: false, blocked: false });
+      continue;
+    }
+
+    if (pinnedFqdn) {
+      resolvedTargets.set(port.wan_id, { fqdn: pinnedFqdn, autoCreated: false, blocked: false });
+      continue;
+    }
+
+    if (autoCreateEnabled) {
+      const publicIp = port.public_ip;
+      const colliding = publicIp ? wanIdsByPublicIp.get(publicIp) ?? [] : [];
+      if (!isValidPublicIpv4(publicIp) || colliding.length > 1) {
+        // Wait for a genuine, non-colliding public IPv4 before minting a permanent subdomain for a new WAN
+        continue;
+      }
+      const generated = generateWanDdnsFqdn(port.wan_id, effectiveBaseDomain);
+      if (!generated) continue;
+      writePinnedWanFqdnToKv(db, port.wan_id, generated);
+      markErr.run({ wan_id: port.wan_id, fqdn: generated, err: port.ddns_last_error });
+      newlyAutoCreated.set(port.wan_id, generated);
+      resolvedTargets.set(port.wan_id, { fqdn: generated, autoCreated: true, blocked: false });
+      log.info('wan-ddns: auto-created permanent subdomain for WAN', {
+        wan: port.wan_name,
+        fqdn: generated,
+        ip: publicIp,
+      });
+    }
+  }
+
+  if (newlyAutoCreated.size > 0 && cfg.configFilePath) {
+    persistAutoCreatedFqdnsToFile(cfg.configFilePath, newlyAutoCreated);
+  }
+
+  const syncOnePort = async (port: (typeof ports)[number]) => {
+      const resolved = resolvedTargets.get(port.wan_id);
+      if (!resolved || resolved.blocked) return;
+      const targetFqdn = resolved.fqdn;
 
       if (!isValidPublicIpv4(port.public_ip)) {
-        // Persist configured FQDN visibility even if public IP has not resolved yet
+        // Persist configured/pinned FQDN visibility even if public IP has not resolved yet
         if (port.ddns_fqdn !== targetFqdn) {
           markErr.run({ wan_id: port.wan_id, fqdn: targetFqdn, err: port.ddns_last_error });
         }
+        writePinnedWanFqdnToKv(db, port.wan_id, targetFqdn);
         return;
       }
 
-      if (duplicateAcrossWans) {
-        const dupErr = `Refused duplicate public IP ${port.public_ip} shared by WAN1 and WAN2 (VPN or WAN failover active)`;
+      const collidingWans = wanIdsByPublicIp.get(port.public_ip) ?? [];
+      if (collidingWans.length > 1) {
+        const wanNames = collidingWans.map((id) => portById.get(id)?.wan_name ?? `WAN${id}`).join(' and ');
+        const dupErr = `Refused duplicate public IP ${port.public_ip} shared by ${wanNames} (VPN or WAN failover active)`;
         markPinnedLockErr.run({ wan_id: port.wan_id, err: dupErr });
         updated.set(port.wan_id, { fqdn: targetFqdn, ok: false, skipped: true, error: dupErr });
-        log.warn('wan-ddns: refused duplicate public IP across WAN1 and WAN2', {
+        log.warn('wan-ddns: refused duplicate public IP across WANs', {
           wan: port.wan_name,
           fqdn: targetFqdn,
           ip: port.public_ip,
+          collidingWans: wanNames,
         });
         return;
       }
@@ -716,6 +1069,7 @@ export async function syncCloudflareWanDns(
         now - port.ddns_synced_at < reverifyMs;
 
       if (isFresh) {
+        writePinnedWanFqdnToKv(db, port.wan_id, targetFqdn);
         updated.set(port.wan_id, { fqdn: targetFqdn, ok: true, skipped: true });
         return;
       }
@@ -726,8 +1080,14 @@ export async function syncCloudflareWanDns(
           if (!relayRes.ok) {
             throw new Error(relayRes.error || 'SSH DDNS relay returned failure');
           }
+          writePinnedWanFqdnToKv(db, port.wan_id, targetFqdn);
           markOk.run({ wan_id: port.wan_id, fqdn: targetFqdn, ip: publicIp, now });
-          updated.set(port.wan_id, { fqdn: targetFqdn, ok: true, skipped: false });
+          updated.set(port.wan_id, {
+            fqdn: targetFqdn,
+            ok: true,
+            skipped: false,
+            autoCreated: resolved.autoCreated || undefined,
+          });
           return;
         }
 
@@ -811,19 +1171,39 @@ export async function syncCloudflareWanDns(
           });
         }
 
+        writePinnedWanFqdnToKv(db, port.wan_id, targetFqdn);
         markOk.run({ wan_id: port.wan_id, fqdn: targetFqdn, ip: publicIp, now });
-        updated.set(port.wan_id, { fqdn: targetFqdn, ok: true, skipped: false });
+        updated.set(port.wan_id, {
+          fqdn: targetFqdn,
+          ok: true,
+          skipped: false,
+          autoCreated: resolved.autoCreated || undefined,
+        });
       } catch (err) {
         const safeErr = redactSecrets(err instanceof Error ? err.message : String(err), [
           cfg.apiToken,
           cfg.zoneId,
         ]);
         markErr.run({ wan_id: port.wan_id, fqdn: targetFqdn, err: safeErr });
-        updated.set(port.wan_id, { fqdn: targetFqdn, ok: false, skipped: false, error: safeErr });
+        updated.set(port.wan_id, {
+          fqdn: targetFqdn,
+          ok: false,
+          skipped: false,
+          autoCreated: resolved.autoCreated || undefined,
+          error: safeErr,
+        });
         log.warn('wan-ddns: sync failed', { wan: port.wan_name, fqdn: targetFqdn, error: safeErr });
       }
-    }),
-  );
+  };
+
+  if (cfg.mode === 'ssh-relay') {
+    // Run SSH relay updates sequentially to avoid file-lock contention and SSH startup bursts
+    for (const port of ports) {
+      await syncOnePort(port);
+    }
+  } else {
+    await Promise.all(ports.map((port) => syncOnePort(port)));
+  }
 
   return { synced: true, updated };
 }
@@ -840,7 +1220,8 @@ export interface ProbeWanPublicIpsOptions {
 
 export async function probeWanPublicIps(
   db: Database.Database,
-  router: Pick<RouterClient, 'ensureWanProbeStaticRoutes'>,
+  router: Pick<RouterClient, 'ensureWanProbeStaticRoutes'> &
+    Partial<Pick<RouterClient, 'ensureWanHairpinStaticRoutes'>>,
   opts: ProbeWanPublicIpsOptions = {},
 ): Promise<Map<number, string | null>> {
   const result = new Map<number, string | null>();
@@ -892,20 +1273,15 @@ export async function probeWanPublicIps(
   const rotated: Array<{ wanId: number; wanName: string; previousIp: string; publicIp: string }> = [];
 
   // Phase 1: Probe all connected WANs concurrently before mutating DB so we can detect
-  // VPN tunnel leaks (both WANs returning the same exit IP) and WAN failover leaks
-  // (e.g. WAN2 failing over onto WAN1 and returning WAN1's public IP).
+  // VPN tunnel leaks (multiple WANs returning the same exit IP) and WAN failover leaks
+  // (e.g. WAN2 or WAN3 failing over onto WAN1 and returning WAN1's public IP).
   const probedByWan = new Map<number, string | null>();
   await Promise.all(
     ports.map(async (port) => {
       const connected = port.status === 'wired' || port.status === 'connected';
       if (!connected) return;
 
-      const endpoints =
-        port.wan_id === 1
-          ? WAN1_PROBE_ENDPOINTS
-          : port.wan_id === 2
-            ? WAN2_PROBE_ENDPOINTS
-            : null;
+      const endpoints = getWanProbeEndpoints(port.wan_id);
       if (!endpoints) return;
 
       let resolvedIp: string | null = null;
@@ -933,28 +1309,56 @@ export async function probeWanPublicIps(
     }),
   );
 
-  // Phase 2: Cross-WAN poisoning guard. Two physically separate ISP WANs cannot share a public IP.
-  const port1 = ports.find((p) => p.wan_id === 1);
-  const port2 = ports.find((p) => p.wan_id === 2);
-  const cand1 = probedByWan.get(1) ?? null;
-  const cand2 = probedByWan.get(2) ?? null;
+  // Phase 2: Generalized N-WAN cross-WAN poisoning guard.
+  // Physically separate ISP WANs cannot share a public IPv4 address.
+  const portById = new Map(ports.map((p) => [p.wan_id, p]));
+  const wansByCandidateIp = new Map<string, number[]>();
+  for (const [wanId, ip] of probedByWan.entries()) {
+    if (!ip) continue;
+    const list = wansByCandidateIp.get(ip) ?? [];
+    list.push(wanId);
+    wansByCandidateIp.set(ip, list);
+  }
+
   const rejectedWans = new Map<number, string>();
 
-  if (cand1 && cand2 && cand1 === cand2) {
-    if (port1?.public_ip === cand1 && port2?.public_ip !== cand1) {
-      rejectedWans.set(2, 'WAN2 probe returned WAN1 public IP (failover or missing /32 route)');
-    } else if (port2?.public_ip === cand2 && port1?.public_ip !== cand2) {
-      rejectedWans.set(1, 'WAN1 probe returned WAN2 public IP (failover or missing /32 route)');
+  // 2a: Multiple WANs returned the exact same IP in this probe pass
+  for (const [ip, collidingIds] of wansByCandidateIp.entries()) {
+    if (collidingIds.length < 2) continue;
+    const existingOwners = collidingIds.filter((id) => portById.get(id)?.public_ip === ip);
+    if (existingOwners.length === 1) {
+      const ownerId = existingOwners[0]!;
+      const ownerName = portById.get(ownerId)?.wan_name ?? `WAN${ownerId}`;
+      for (const id of collidingIds) {
+        if (id === ownerId) continue;
+        const wName = portById.get(id)?.wan_name ?? `WAN${id}`;
+        rejectedWans.set(id, `${wName} probe returned ${ownerName} public IP (failover or missing /32 route)`);
+      }
     } else {
-      rejectedWans.set(1, 'WAN1 and WAN2 returned identical public IP (VPN tunnel or failover active)');
-      rejectedWans.set(2, 'WAN1 and WAN2 returned identical public IP (VPN tunnel or failover active)');
+      const names = collidingIds.map((id) => portById.get(id)?.wan_name ?? `WAN${id}`).join(' and ');
+      for (const id of collidingIds) {
+        rejectedWans.set(id, `${names} returned identical public IP (VPN tunnel or failover active)`);
+      }
     }
-  } else {
-    if (cand2 && !cand1 && port1?.public_ip && cand2 === port1.public_ip && port2?.public_ip !== cand2) {
-      rejectedWans.set(2, 'WAN2 probe returned WAN1 persisted public IP while WAN1 probe was unavailable');
-    }
-    if (cand1 && !cand2 && port2?.public_ip && cand1 === port2.public_ip && port1?.public_ip !== cand1) {
-      rejectedWans.set(1, 'WAN1 probe returned WAN2 persisted public IP while WAN2 probe was unavailable');
+  }
+
+  // 2b: A WAN probed an IP currently persisted on another WAN whose own probe was unavailable
+  for (const [wanId, candIp] of probedByWan.entries()) {
+    if (!candIp || rejectedWans.has(wanId)) continue;
+    const selfPort = portById.get(wanId);
+    if (selfPort?.public_ip === candIp) continue;
+    const conflictingOther = ports.find(
+      (other) =>
+        other.wan_id !== wanId &&
+        other.public_ip === candIp &&
+        (!probedByWan.get(other.wan_id) || probedByWan.get(other.wan_id) === candIp),
+    );
+    if (conflictingOther) {
+      const wName = selfPort?.wan_name ?? `WAN${wanId}`;
+      rejectedWans.set(
+        wanId,
+        `${wName} probe returned ${conflictingOther.wan_name} persisted public IP while ${conflictingOther.wan_name} probe was unavailable`,
+      );
     }
   }
 
@@ -971,7 +1375,7 @@ export async function probeWanPublicIps(
       continue;
     }
 
-    if (port.wan_id !== 1 && port.wan_id !== 2) {
+    if (!getWanProbeEndpoints(port.wan_id)) {
       result.set(port.wan_id, port.public_ip);
       continue;
     }
@@ -1021,6 +1425,39 @@ export async function probeWanPublicIps(
         previousIp: port.public_ip,
         publicIp: resolvedIp,
       });
+    }
+  }
+
+  // Keep cross-WAN /32 hairpin static routes in sync so LAN clients can reach both
+  // WAN1 and WAN2 subdomains reliably even when upstream ISP modems lack Hairpin NAT.
+  if (typeof router.ensureWanHairpinStaticRoutes === 'function') {
+    const previouslyManagedIps = readManagedHairpinIpsFromKv(db);
+    const wanPublicIps: Record<number, string> = {};
+    if (sshCfg.enabled) {
+      for (const port of ports) {
+        const connected = port.status === 'wired' || port.status === 'connected';
+        if (!connected) continue;
+        const ip = result.get(port.wan_id);
+        if (ip && isValidPublicIpv4(ip)) {
+          wanPublicIps[port.wan_id] = ip;
+        }
+      }
+    }
+    try {
+      const hairpinRes = await router.ensureWanHairpinStaticRoutes({
+        wanPublicIps,
+        previouslyManagedIps,
+      });
+      if (hairpinRes.ok) {
+        const nextIps = Object.values(hairpinRes.activeTargets);
+        const prevSorted = [...new Set(previouslyManagedIps)].sort().join(',');
+        const nextSorted = [...new Set(nextIps)].sort().join(',');
+        if (prevSorted !== nextSorted) {
+          writeManagedHairpinIpsToKv(db, nextIps);
+        }
+      }
+    } catch (err) {
+      log.warn('wan-public-ip: cross-WAN hairpin static route sync failed', String(err));
     }
   }
 

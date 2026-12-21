@@ -14,11 +14,14 @@ import {
   SshLocalRelay,
   WAN1_PROBE_ENDPOINTS,
   WAN2_PROBE_ENDPOINTS,
+  WAN3_PROBE_ENDPOINTS,
+  cleanSshStderr,
   evaluateSshSelfHeal,
   getSshAccessConfig,
   loadCloudflareDdnsConfigFromEnv,
   parseCloudflareTraceIp,
   probeWanPublicIps,
+  resolveMultiWanSshVips,
   resolveSymmetricSshVips,
   setSshAccessConfig,
   syncCloudflareWanDns,
@@ -1076,4 +1079,373 @@ test('getPortMappings throwOnError distinguishes transient fetch failures from a
   const silent = await router.getPortMappings();
   assert.deepEqual(silent, []);
   await assert.rejects(() => router.getPortMappings({ throwOnError: true }), /fetch failed/);
+});
+
+test('dynamic WAN3: auto-creates /32 probe routes, detects distinct IP, guards failover poisoning, auto-mints & permanently pins subdomain, and configures WAN3 SSH', async () => {
+  const db = createTestDb();
+  const router = new MockWanSshRouterClient();
+  router.wanInfo.push({
+    ID: 3,
+    wanStatus: 'wired',
+    wanType: 'static',
+    wanIP: '192.168.8.17',
+    wanGateway: '192.168.8.1',
+    wanUpFlux: '4KB/s',
+    wanDownFlux: '16KB/s',
+  });
+  router.dmzEntries.push({ ID: 3, dmzEn: false, dmzHost: '', vpnFilter: false });
+  const t0 = 1_700_500_000_000;
+
+  // 1) Static routes auto-created for WAN1, WAN2, AND WAN3 (6 total)
+  const routeRes = await router.ensureWanProbeStaticRoutes();
+  assert.equal(routeRes.ok, true);
+  assert.equal(router.staticRoutes.length, 6);
+  const byIp = new Map(router.staticRoutes.map((r) => [r.staticRouteNet, r]));
+  assert.equal(byIp.get(WAN3_PROBE_ENDPOINTS.httpsIp)?.staticRouteWAN, 'WAN3');
+  assert.equal(byIp.get(WAN3_PROBE_ENDPOINTS.httpsIp)?.staticRouteGateway, '192.168.8.1');
+  assert.equal(byIp.get(WAN3_PROBE_ENDPOINTS.dnsIp)?.staticRouteWAN, 'WAN3');
+
+  syncTrafficControlToDb(
+    db,
+    {
+      qosPolicy: 2,
+      wanRoutePolicyType: 'custom',
+      wanPorts: [
+        { wanId: 1, wanName: 'WAN1', status: 'wired', wanType: 'static', wanIp: '192.168.3.13', wanGateway: '192.168.3.1', upFluxBps: 100, downFluxBps: 200 },
+        { wanId: 2, wanName: 'WAN2', status: 'wired', wanType: 'static', wanIp: '192.168.2.17', wanGateway: '192.168.2.1', upFluxBps: 50, downFluxBps: 100 },
+        { wanId: 3, wanName: 'WAN3', status: 'wired', wanType: 'static', wanIp: '192.168.8.17', wanGateway: '192.168.8.1', upFluxBps: 10, downFluxBps: 20 },
+      ],
+      qosDevices: [],
+      wanBindings: [],
+    },
+    t0,
+  );
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tenda-wan3-ddns-'));
+  const cfgFile = path.join(tmpDir, 'tenda-cloudflare-ddns.json');
+  fs.writeFileSync(
+    cfgFile,
+    JSON.stringify({
+      sshHost: 'relay-box',
+      remoteScript: '/opt/secrets/ddns_sync.php',
+      wan1Fqdn: 'w1-alpha12345.example.net',
+      wan2Fqdn: 'w2-bravo67890.example.net',
+    }),
+    { mode: 0o600 },
+  );
+
+  try {
+    const relayCfg = loadCloudflareDdnsConfigFromEnv({}, cfgFile);
+    assert.equal(relayCfg.enabled, true);
+    assert.equal(relayCfg.baseDomain, 'example.net');
+    assert.equal(relayCfg.autoCreateSubdomains, true);
+
+    const sshCalls: Array<{ fqdn: string; ip: string }> = [];
+    const mockSshExec = async (_h: string, _s: string, fqdn: string, ip: string) => {
+      sshCalls.push({ fqdn, ip });
+      return { ok: true as const };
+    };
+
+    // 2) First establish WAN1 & WAN2; simulate WAN3 failing over to WAN1 -> WAN3 must be REJECTED and NOT mint a subdomain!
+    await probeWanPublicIps(db, router, {
+      now: t0 + 1000,
+      httpsProbeFn: async (ip) => {
+        if (ip === WAN1_PROBE_ENDPOINTS.httpsIp) return '156.196.70.201';
+        if (ip === WAN2_PROBE_ENDPOINTS.httpsIp) return '156.196.86.149';
+        return null;
+      },
+      dnsProbeFn: async () => null,
+      ddnsConfig: relayCfg,
+      ddnsSshExecFn: mockSshExec,
+    });
+    assert.equal(sshCalls.length, 2);
+
+    sshCalls.length = 0;
+    const poisoned = await probeWanPublicIps(db, router, {
+      now: t0 + 2000,
+      httpsProbeFn: async (ip) => {
+        if (ip === WAN1_PROBE_ENDPOINTS.httpsIp) return '156.196.70.201';
+        if (ip === WAN2_PROBE_ENDPOINTS.httpsIp) return '156.196.86.149';
+        if (ip === WAN3_PROBE_ENDPOINTS.httpsIp) return '156.196.70.201'; // failover leak onto WAN1!
+        return null;
+      },
+      dnsProbeFn: async () => null,
+      ddnsConfig: relayCfg,
+      ddnsSshExecFn: mockSshExec,
+    });
+    assert.equal(poisoned.get(1), '156.196.70.201');
+    assert.equal(poisoned.get(2), '156.196.86.149');
+    assert.equal(poisoned.get(3), null);
+    assert.equal(sshCalls.length, 0);
+
+    // 3) WAN3 gets its real distinct public IP -> auto-creates w3-<10chars>.example.net, pins in DB/kv/JSON, syncs!
+    const liveWan3 = await probeWanPublicIps(db, router, {
+      now: t0 + 3000,
+      httpsProbeFn: async (ip) => {
+        if (ip === WAN1_PROBE_ENDPOINTS.httpsIp) return '156.196.70.201';
+        if (ip === WAN2_PROBE_ENDPOINTS.httpsIp) return '156.196.86.149';
+        if (ip === WAN3_PROBE_ENDPOINTS.httpsIp) return '41.44.88.12';
+        return null;
+      },
+      dnsProbeFn: async () => null,
+      ddnsConfig: relayCfg,
+      ddnsSshExecFn: mockSshExec,
+    });
+    assert.equal(liveWan3.get(3), '41.44.88.12');
+    assert.equal(sshCalls.length, 1);
+    const createdFqdn = sshCalls[0]!.fqdn;
+    assert.match(createdFqdn, /^w3-[a-z0-9]{10}\.example\.net$/);
+    assert.equal(sshCalls[0]!.ip, '41.44.88.12');
+
+    // Persisted to external JSON config file automatically
+    const savedJson = JSON.parse(fs.readFileSync(cfgFile, 'utf8')) as Record<string, string>;
+    assert.equal(savedJson.wan3Fqdn, createdFqdn);
+    assert.equal(savedJson.wan1Fqdn, 'w1-alpha12345.example.net');
+    assert.equal(savedJson.wan2Fqdn, 'w2-bravo67890.example.net');
+
+    // 4) Unplug WAN3 (removed from router_wan_ports), then plug back in -> restores EXACT SAME pinned subdomain from kv!
+    syncTrafficControlToDb(
+      db,
+      {
+        qosPolicy: 2,
+        wanRoutePolicyType: 'custom',
+        wanPorts: [
+          { wanId: 1, wanName: 'WAN1', status: 'wired', wanType: 'static', wanIp: '192.168.3.13', wanGateway: '192.168.3.1', upFluxBps: 100, downFluxBps: 200 },
+          { wanId: 2, wanName: 'WAN2', status: 'wired', wanType: 'static', wanIp: '192.168.2.17', wanGateway: '192.168.2.1', upFluxBps: 50, downFluxBps: 100 },
+        ],
+        qosDevices: [],
+        wanBindings: [],
+      },
+      t0 + 4000,
+    );
+    syncTrafficControlToDb(
+      db,
+      {
+        qosPolicy: 2,
+        wanRoutePolicyType: 'custom',
+        wanPorts: [
+          { wanId: 1, wanName: 'WAN1', status: 'wired', wanType: 'static', wanIp: '192.168.3.13', wanGateway: '192.168.3.1', upFluxBps: 100, downFluxBps: 200 },
+          { wanId: 2, wanName: 'WAN2', status: 'wired', wanType: 'static', wanIp: '192.168.2.17', wanGateway: '192.168.2.1', upFluxBps: 50, downFluxBps: 100 },
+          { wanId: 3, wanName: 'WAN3', status: 'wired', wanType: 'static', wanIp: '192.168.8.17', wanGateway: '192.168.8.1', upFluxBps: 10, downFluxBps: 20 },
+        ],
+        qosDevices: [],
+        wanBindings: [],
+      },
+      t0 + 5000,
+    );
+    const restoredRow = db
+      .prepare(`SELECT ddns_fqdn FROM router_wan_ports WHERE wan_id = 3`)
+      .get() as { ddns_fqdn: string | null };
+    assert.equal(restoredRow.ddns_fqdn, createdFqdn);
+
+    // 5) WAN3 ISP IP rotates -> updates the EXACT SAME pinned subdomain (never generates a second one)
+    sshCalls.length = 0;
+    await probeWanPublicIps(db, router, {
+      now: t0 + 6000,
+      httpsProbeFn: async (ip) => {
+        if (ip === WAN1_PROBE_ENDPOINTS.httpsIp) return '156.196.70.201';
+        if (ip === WAN2_PROBE_ENDPOINTS.httpsIp) return '156.196.86.149';
+        if (ip === WAN3_PROBE_ENDPOINTS.httpsIp) return '41.44.99.55';
+        return null;
+      },
+      dnsProbeFn: async () => null,
+      ddnsConfig: relayCfg,
+      ddnsSshExecFn: mockSshExec,
+    });
+    assert.deepEqual(sshCalls, [{ fqdn: createdFqdn, ip: '41.44.99.55' }]);
+
+    // 6) Multi-WAN SSH VIPs & port mapping for WAN1 + WAN2 + WAN3
+    const multiVips = resolveMultiWanSshVips(
+      '192.168.0.7',
+      [1, 2, 3],
+      new Set(['192.168.0.7', '192.168.0.241', '192.168.0.242', '192.168.0.243']),
+    );
+    assert.equal(multiVips.ipByWan[1], '192.168.0.241');
+    assert.equal(multiVips.ipByWan[2], '192.168.0.242');
+    assert.equal(multiVips.ipByWan[3], '192.168.0.243');
+
+    const sshRes = await router.configureSshPortMapping({
+      enabled: true,
+      targetIp: '192.168.0.7',
+      wanTargetIps: multiVips.ipByWan,
+      wanIds: [1, 2, 3],
+      externalPort: 22222,
+    });
+    assert.equal(sshRes.ok, true);
+    assert.equal(sshRes.wanRules[1]?.serverIp, '192.168.0.241');
+    assert.equal(sshRes.wanRules[2]?.serverIp, '192.168.0.242');
+    assert.equal(sshRes.wanRules[3]?.serverIp, '192.168.0.243');
+    assert.equal(sshRes.wanRules[3]?.wanId, 3);
+    assert.equal(router.wanRouteRules.find((r) => r.IPGroupName === 'ssh_wan3')?.wanRouteRuleWAN, 'WAN3');
+
+    const healCheck = evaluateSshSelfHeal({
+      sshCfg: { enabled: true, targetIp: '192.168.0.7', externalPort: 22222, sshUser: 'michaeltawfik' },
+      vips: multiVips,
+      mappings: await router.getPortMappings(),
+      wanBindings: [
+        { ip: '192.168.0.241', wanPort: 'WAN1', ruleEnabled: true },
+        { ip: '192.168.0.242', wanPort: 'WAN2', ruleEnabled: true },
+        { ip: '192.168.0.243', wanPort: 'WAN3', ruleEnabled: true },
+      ],
+      wanRoutePolicy: 'custom',
+      activeWanIds: new Set([1, 2, 3]),
+    });
+    assert.equal(healCheck.needsRepair, false);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('ensureWanHairpinStaticRoutes maintains cross-WAN /32 loopback routes, reuses slots on IP rotation, cleans up on single-WAN/disable, and leaves probe/user routes untouched', async () => {
+  const db = createTestDb();
+  const router = new MockWanSshRouterClient();
+  const t0 = 1_700_300_000_000;
+
+  // Seed a user-created unrelated static route to prove it is never touched
+  router.staticRoutes.push({
+    ID: 99,
+    staticRouteNet: '8.8.4.4',
+    staticRouteMask: '255.255.255.255',
+    staticRouteGateway: '192.168.3.1',
+    staticRouteWAN: 'WAN1',
+  });
+
+  syncTrafficControlToDb(
+    db,
+    {
+      qosPolicy: 2,
+      wanRoutePolicyType: 'custom',
+      wanPorts: [
+        { wanId: 1, wanName: 'WAN1', status: 'wired', wanType: 'static', wanIp: '192.168.3.13', wanGateway: '192.168.3.1', upFluxBps: 100, downFluxBps: 200 },
+        { wanId: 2, wanName: 'WAN2', status: 'wired', wanType: 'static', wanIp: '192.168.2.13', wanGateway: '192.168.2.1', upFluxBps: 50, downFluxBps: 100 },
+      ],
+      qosDevices: [],
+      wanBindings: [],
+    },
+    t0,
+  );
+  setSshAccessConfig(db, { enabled: true, targetIp: '192.168.0.7', externalPort: 22222, sshUser: 'michaeltawfik' });
+
+  // 1) Initial pass creates 4 probe routes + 2 cross-WAN hairpin routes
+  await probeWanPublicIps(db, router, {
+    now: t0 + 1000,
+    httpsProbeFn: async (ip) => (ip === WAN1_PROBE_ENDPOINTS.httpsIp ? '41.34.132.112' : '41.40.41.18'),
+    dnsProbeFn: async () => null,
+    ddnsConfig: loadCloudflareDdnsConfigFromEnv({}, '/nonexistent/cf-ddns.json'),
+  });
+
+  const byNet1 = new Map(router.staticRoutes.map((r) => [r.staticRouteNet, r]));
+  assert.equal(byNet1.get('41.34.132.112')?.staticRouteWAN, 'WAN2');
+  assert.equal(byNet1.get('41.34.132.112')?.staticRouteGateway, '192.168.2.1');
+  assert.equal(byNet1.get('41.40.41.18')?.staticRouteWAN, 'WAN1');
+  assert.equal(byNet1.get('41.40.41.18')?.staticRouteGateway, '192.168.3.1');
+  assert.equal(byNet1.get('8.8.4.4')?.staticRouteWAN, 'WAN1');
+  assert.equal(router.staticRoutes.length, 7); // 1 user + 4 probe + 2 hairpin
+
+  const kvManaged = JSON.parse(
+    (db.prepare(`SELECT value FROM kv WHERE key = 'wan.hairpin_route_ips'`).get() as { value: string }).value,
+  );
+  assert.deepEqual(kvManaged, ['41.34.132.112', '41.40.41.18']);
+
+  // 2) Idempotent pass makes zero setStaticRoute writes
+  router.calls = [];
+  await probeWanPublicIps(db, router, {
+    now: t0 + 61_000,
+    httpsProbeFn: async (ip) => (ip === WAN1_PROBE_ENDPOINTS.httpsIp ? '41.34.132.112' : '41.40.41.18'),
+    dnsProbeFn: async () => null,
+    ddnsConfig: loadCloudflareDdnsConfigFromEnv({}, '/nonexistent/cf-ddns.json'),
+  });
+  assert.equal(router.calls.filter((c) => c.modules.includes('setStaticRoute')).length, 0);
+
+  // 3) ISP rotates WAN1 IP -> old route reused/replaced in-place (count stays 7)
+  const oldWan1RouteId = byNet1.get('41.34.132.112')?.ID;
+  await probeWanPublicIps(db, router, {
+    now: t0 + 121_000,
+    httpsProbeFn: async (ip) => (ip === WAN1_PROBE_ENDPOINTS.httpsIp ? '156.196.46.156' : '41.40.41.18'),
+    dnsProbeFn: async () => null,
+    ddnsConfig: loadCloudflareDdnsConfigFromEnv({}, '/nonexistent/cf-ddns.json'),
+  });
+  const byNet2 = new Map(router.staticRoutes.map((r) => [r.staticRouteNet, r]));
+  assert.equal(byNet2.has('41.34.132.112'), false);
+  assert.equal(byNet2.get('156.196.46.156')?.ID, oldWan1RouteId);
+  assert.equal(byNet2.get('156.196.46.156')?.staticRouteWAN, 'WAN2');
+  assert.equal(router.staticRoutes.length, 7);
+
+  // 4) Colliding/private/CGNAT IPs are refused without adding bogus routes
+  const safeCheck = await router.ensureWanHairpinStaticRoutes({
+    wanPublicIps: { 1: '100.64.0.10', 2: '192.168.1.5' },
+    previouslyManagedIps: ['156.196.46.156', '41.40.41.18'],
+  });
+  assert.equal(safeCheck.ok, true);
+  assert.deepEqual(safeCheck.activeTargets, {});
+  assert.equal(safeCheck.deletedCount, 2);
+  assert.equal(router.staticRoutes.length, 5); // 1 user + 4 probe kept untouched
+  assert.equal(router.staticRoutes.some((r) => r.staticRouteNet === '8.8.4.4'), true);
+});
+
+test('cleanSshStderr strips SSH banner noise and syncCloudflareWanDns runs ssh-relay updates sequentially', async () => {
+  assert.equal(cleanSshStderr('Ubuntu 24.04.5 LTS\n'), '');
+  assert.equal(
+    cleanSshStderr('Ubuntu 24.04.5 LTS\nConnection timed out\n'),
+    'Connection timed out',
+  );
+
+  const db = createTestDb();
+  const t0 = 1_700_400_000_000;
+  syncTrafficControlToDb(
+    db,
+    {
+      qosPolicy: 2,
+      wanRoutePolicyType: 'custom',
+      wanPorts: [
+        { wanId: 1, wanName: 'WAN1', status: 'wired', wanType: 'static', wanIp: '192.168.3.13', wanGateway: '192.168.3.1', upFluxBps: 10, downFluxBps: 20 },
+        { wanId: 2, wanName: 'WAN2', status: 'wired', wanType: 'static', wanIp: '192.168.2.13', wanGateway: '192.168.2.1', upFluxBps: 10, downFluxBps: 20 },
+      ],
+      qosDevices: [],
+      wanBindings: [],
+    },
+    t0,
+  );
+  db.prepare(`UPDATE router_wan_ports SET public_ip = ? WHERE wan_id = ?`).run('41.34.132.112', 1);
+  db.prepare(`UPDATE router_wan_ports SET public_ip = ? WHERE wan_id = ?`).run('41.40.41.18', 2);
+
+  let inFlight = 0;
+  let maxInFlight = 0;
+  const order: string[] = [];
+  const res = await syncCloudflareWanDns(
+    db,
+    {
+      enabled: true,
+      mode: 'ssh-relay',
+      apiToken: '',
+      zoneId: '',
+      sshHost: 'relay-box',
+      remoteScript: '/opt/secrets/tenda_ddns_sync.php',
+      wan1Fqdn: 'w1-seq.example.net',
+      wan2Fqdn: 'w2-seq.example.net',
+      wanFqdns: { 1: 'w1-seq.example.net', 2: 'w2-seq.example.net' },
+    },
+    {
+      now: t0,
+      force: true,
+      sshExecFn: async (_h, _s, fqdn) => {
+        inFlight++;
+        maxInFlight = Math.max(maxInFlight, inFlight);
+        order.push(`start:${fqdn}`);
+        await new Promise((r) => setTimeout(r, 20));
+        order.push(`end:${fqdn}`);
+        inFlight--;
+        return { ok: true };
+      },
+    },
+  );
+
+  assert.equal(res.synced, true);
+  assert.equal(maxInFlight, 1);
+  assert.deepEqual(order, [
+    'start:w1-seq.example.net',
+    'end:w1-seq.example.net',
+    'start:w2-seq.example.net',
+    'end:w2-seq.example.net',
+  ]);
 });
