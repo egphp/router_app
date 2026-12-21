@@ -75,10 +75,10 @@ enum TendaAPIError: LocalizedError {
     }
 }
 
-/// Signed OwnerDeviceAuth v2 transport for TendaVault (`https://tv-eg.com:2055/api/native/v2/*`).
+/// Signed OwnerDeviceAuth v2 transport for TendaVault (`https://m.egphp.com:2055/api/native/v2/*`).
 /// Strictly blocks all live network traffic whenever `OwnerReviewGate.transportOn` is true.
 actor TendaClient {
-    static let baseURL = URL(string: "https://tv-eg.com:2055")!
+    static let baseURL = URL(string: "https://m.egphp.com:2055")!
     static let v2Prefix = "/api/native/v2"
 
     private let session: SessionManager
