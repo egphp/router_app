@@ -83,12 +83,16 @@ export async function POST(req: Request) {
         typeof args.download_limit_kbs === 'number' ? Math.round(args.download_limit_kbs) : undefined,
       uploadLimitKbs:
         typeof args.upload_limit_kbs === 'number' ? Math.round(args.upload_limit_kbs) : undefined,
-      wanPort:
-        args.wan_port === 1 || args.wan_port === 'WAN1'
-          ? 1
-          : args.wan_port === 2 || args.wan_port === 'WAN2'
-          ? 2
-          : undefined,
+      wanPort: (() => {
+        if (typeof args.wan_port === 'number' && Number.isInteger(args.wan_port) && args.wan_port >= 1 && args.wan_port <= 8) {
+          return args.wan_port;
+        }
+        if (typeof args.wan_port === 'string') {
+          const m = args.wan_port.trim().toUpperCase().match(/^(?:WAN)?([1-8])$/);
+          if (m) return Number(m[1]);
+        }
+        return undefined;
+      })(),
       dhcpReserved: kind === 'reserve_dhcp' ? true : undefined,
       alertId: typeof args.alert_id === 'number' ? args.alert_id : undefined,
     };

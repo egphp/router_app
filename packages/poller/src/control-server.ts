@@ -16,7 +16,7 @@ import {
   getSshAccessConfig,
   isValidExternalSshPort,
   probeWanPublicIps,
-  resolveSymmetricSshVips,
+  resolveMultiWanSshVips,
   setSshAccessConfig,
   syncPortMappingsToDb,
 } from './wan-public-ip.js';
@@ -172,12 +172,23 @@ export function startControlServer(
           return;
         }
 
-        const vips = resolveSymmetricSshVips(targetIp);
+        let activeWanIds: number[] = [];
+        try {
+          const rows = db
+            .prepare(`SELECT wan_id FROM router_wan_ports WHERE status IN ('wired', 'connected') ORDER BY wan_id ASC`)
+            .all() as Array<{ wan_id: number }>;
+          activeWanIds = rows.map((r) => Number(r.wan_id)).filter((id) => Number.isInteger(id) && id >= 1);
+        } catch {
+          // Table may not exist yet in isolated unit tests
+        }
+        const vips = resolveMultiWanSshVips(targetIp, activeWanIds.length > 0 ? activeWanIds : [1, 2]);
         const applied = await router.configureSshPortMapping({
           enabled,
           targetIp,
-          wan1TargetIp: vips.wan1Ip,
-          wan2TargetIp: vips.wan2Ip,
+          wan1TargetIp: vips.ipByWan[1] ?? vips.wan1Ip,
+          wan2TargetIp: vips.ipByWan[2] ?? vips.wan2Ip,
+          wanTargetIps: vips.ipByWan,
+          wanIds: activeWanIds.length > 0 ? activeWanIds : undefined,
           externalPort,
         });
         if (!applied.ok) {

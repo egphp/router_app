@@ -114,7 +114,7 @@ export default function ConsumptionPage() {
         <div>
           <h1 className="text-xl font-semibold">Consumption per device</h1>
           <p className="text-xs text-slate-500 mt-0.5" dir="auto">
-            حساب إنترنت معاير على خطوط <bdi>WAN1 + WAN2</bdi> مع فصل البث المحلي للكاميرات والربيتر
+            حساب إنترنت معاير على خطوط <bdi>Multi-WAN</bdi> مع فصل البث المحلي للكاميرات والربيتر
           </p>
         </div>
         <div className="grid grid-cols-1 gap-2 sm:flex sm:items-center">

@@ -19,7 +19,7 @@ import {
 } from 'lucide-react';
 import { fetcher } from '../lib/fetcher';
 import { formatBps, timeAgo } from '../lib/format';
-import { MAX_ROUTER_KBS } from '../lib/control-format';
+import { MAX_ROUTER_KBS, getWanVisual } from '../lib/control-format';
 
 interface NetworkControlSummaryResponse {
   ok: boolean;
@@ -62,6 +62,8 @@ interface NetworkControlSummaryResponse {
     wan1_active: boolean;
     wan2_active: boolean;
     wan2_internal_port: number | null;
+    active_wans?: number[];
+    wan_internal_ports?: Record<number, number>;
   };
 }
 
@@ -253,17 +255,30 @@ export function WanQosOverview() {
 
   return (
     <div className="card p-3.5 sm:p-4 animate-fade-in space-y-3">
-      <div className="grid grid-cols-1 lg:grid-cols-3 gap-2.5 sm:gap-3">
-        {/* WAN1 & WAN2 Cards with Live Public IPs + 1-Click SSH Copy */}
+      <div
+        className={clsx(
+          'grid grid-cols-1 gap-2.5 sm:gap-3',
+          wanItems.length >= 3 ? 'md:grid-cols-2 xl:grid-cols-4' : 'lg:grid-cols-3',
+        )}
+      >
+        {/* Dynamic Multi-WAN Cards with Live Public IPs + Private DDNS + 1-Click SSH Copy */}
         {wanItems.map((w) => {
           const connected = w.status === 'wired' || w.status === 'connected';
-          const isWan1 = w.wan_id === 1;
+          const visual = getWanVisual(w.wan_id);
           const filterKey = w.wan_name.toLowerCase();
           const publicIp = w.public_ip ?? null;
           const ddnsFqdn = w.ddns_fqdn ?? null;
           const ddnsSynced = Boolean(ddnsFqdn && publicIp && w.ddns_synced_ip === publicIp && !w.ddns_last_error);
           const sshHost = ddnsFqdn || publicIp;
-          const sshActiveOnWan = ssh.enabled && (isWan1 ? ssh.wan1_active : ssh.wan2_active);
+          const sshActiveOnWan =
+            ssh.enabled &&
+            (Array.isArray(ssh.active_wans)
+              ? ssh.active_wans.includes(w.wan_id)
+              : w.wan_id === 1
+                ? ssh.wan1_active
+                : w.wan_id === 2
+                  ? ssh.wan2_active
+                  : false);
           const sshCmd = sshHost ? buildSshCommand(ssh.ssh_user, sshHost, ssh.external_port) : '';
           const dnsCopyId = `dns-${w.wan_id}`;
           const ipCopyId = `ip-${w.wan_id}`;
@@ -278,7 +293,7 @@ export function WanQosOverview() {
                 <Link
                   href={`/devices?filter=${encodeURIComponent(filterKey)}`}
                   className="inline-flex items-center gap-2 text-xs font-semibold hover:opacity-85 transition-opacity"
-                  style={{ color: isWan1 ? 'var(--mint)' : 'var(--lavender)' }}
+                  style={{ color: visual.color }}
                 >
                   <span
                     className="w-2 h-2 rounded-full shrink-0"
@@ -305,7 +320,7 @@ export function WanQosOverview() {
                     href={`/devices?filter=${encodeURIComponent(filterKey)}`}
                     className={clsx(
                       'chip !py-0.5 !px-2 !text-[10px] tabular-nums hover:opacity-90 transition-opacity',
-                      isWan1 ? 'chip-mint' : 'chip-lavender',
+                      visual.chip,
                     )}
                   >
                     {w.pinned_device_count} pinned
@@ -545,7 +560,9 @@ export function WanQosOverview() {
                 className="accent-[var(--mint)] w-4 h-4"
               />
               <span className="font-medium" style={{ color: 'var(--text)' }}>
-                فتح بورت <bdi dir="ltr">SSH (TCP)</bdi> فقط للماك عبر <bdi dir="ltr">WAN1 + WAN2</bdi> مع إبقاء <bdi dir="ltr">DMZ</bdi> مغلقاً ومفتاح <bdi dir="ltr">SSH Key-Only</bdi> فقط
+                فتح بورت <bdi dir="ltr">SSH (TCP)</bdi> فقط للماك عبر{' '}
+                <bdi dir="ltr">{wanItems.map((w) => w.wan_name).join(' + ')}</bdi> مع إبقاء <bdi dir="ltr">DMZ</bdi> مغلقاً ومفتاح{' '}
+                <bdi dir="ltr">SSH Key-Only</bdi> فقط
               </span>
             </label>
           </div>
@@ -616,7 +633,7 @@ export function WanQosOverview() {
           )}
 
           {wanItems.some((w) => Boolean(w.ddns_fqdn || w.public_ip)) && (
-            <div className="flex flex-col sm:flex-row gap-2 text-xs font-mono tabular-nums" dir="ltr">
+            <div className="flex flex-col sm:flex-row sm:flex-wrap gap-2 text-xs font-mono tabular-nums" dir="ltr">
               {wanItems.map((w) => {
                 const targetHost = w.ddns_fqdn || w.public_ip;
                 if (!targetHost) return null;

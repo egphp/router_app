@@ -4,7 +4,7 @@ import useSWR from 'swr';
 import { BarChart, Bar, LineChart, Line, XAxis, YAxis, Tooltip, ResponsiveContainer, CartesianGrid, Legend } from 'recharts';
 import { fetcher } from '../lib/fetcher';
 import { formatBps, formatBytes, formatMacShort, categoryIcon, categoryLabel, formatDuration, timeAgo } from '../lib/format';
-import { formatSpeedLimitKbs } from '../lib/control-format';
+import { formatSpeedLimitKbs, getWanVisual } from '../lib/control-format';
 import { IpHistoryList, type IpHistoryEntry } from './SecurityFindingDetails';
 import { DeviceControlPanel } from './DeviceControlModal';
 
@@ -149,7 +149,7 @@ export function DeviceDetailClient({ device, initialStats, initialSessions, dail
                   )}
                   {currentDevice.wan_port && (
                     <span
-                      className={`chip !py-0.5 !px-2 !text-[10px] font-mono tabular-nums ${currentDevice.wan_port.toUpperCase() === 'WAN1' ? 'chip-mint' : 'chip-lavender'}`}
+                      className={`chip !py-0.5 !px-2 !text-[10px] font-mono tabular-nums ${getWanVisual(currentDevice.wan_port).chip}`}
                       dir="ltr"
                       title={currentDevice.wan_group_name ? `WAN Rule: ${currentDevice.wan_group_name}` : undefined}
                     >

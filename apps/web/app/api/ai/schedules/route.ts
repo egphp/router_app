@@ -36,7 +36,7 @@ function localFallbackParsePrompt(prompt: string): {
   categories: string[];
   download_limit_kbs: number;
   upload_limit_kbs: number;
-  wan_port: 'WAN1' | 'WAN2' | null;
+  wan_port: string | null;
   summary_ar: string;
 } {
   const lower = prompt.toLowerCase();
@@ -70,9 +70,14 @@ function localFallbackParsePrompt(prompt: string): {
     ul = 512;
   }
 
-  const wanPort = /wan\s*2|خط\s*2|التاني|الثاني/i.test(prompt)
+  const explicitWanMatch = prompt.match(/(?:wan|خط)\s*([1-8])/i);
+  const wanPort = explicitWanMatch
+    ? `WAN${explicitWanMatch[1]}`
+    : /التالت|الثالث/i.test(prompt)
+    ? 'WAN3'
+    : /التاني|الثاني/i.test(prompt)
     ? 'WAN2'
-    : /wan\s*1|خط\s*1|الأول|الاول/i.test(prompt)
+    : /الأول|الاول/i.test(prompt)
     ? 'WAN1'
     : null;
 
@@ -117,12 +122,17 @@ export async function POST(req: Request) {
   let endHhmm = typeof body.end_hhmm === 'string' ? body.end_hhmm.trim() : '17:00';
   let downloadLimitKbs = Math.max(0, Math.min(128_000, Math.round(Number(body.download_limit_kbs ?? 1024))));
   let uploadLimitKbs = Math.max(0, Math.min(128_000, Math.round(Number(body.upload_limit_kbs ?? 256))));
-  let wanPort: string | null =
-    body.wan_port === 'WAN1' || body.wan_port === 1
-      ? 'WAN1'
-      : body.wan_port === 'WAN2' || body.wan_port === 2
-      ? 'WAN2'
-      : null;
+  const parseWanPortValue = (raw: unknown): string | null => {
+    if (typeof raw === 'number' && Number.isInteger(raw) && raw >= 1 && raw <= 8) return `WAN${raw}`;
+    if (typeof raw === 'string') {
+      const up = raw.trim().toUpperCase();
+      if (/^WAN[1-8]$/.test(up)) return up;
+      const n = Number(up);
+      if (Number.isInteger(n) && n >= 1 && n <= 8) return `WAN${n}`;
+    }
+    return null;
+  };
+  let wanPort: string | null = parseWanPortValue(body.wan_port);
   let selector: { macs?: string[]; categories?: string[] } = {
     macs: Array.isArray(body.macs) ? body.macs.filter((m): m is string => typeof m === 'string') : [],
     categories: Array.isArray(body.categories)
@@ -158,7 +168,7 @@ export async function POST(req: Request) {
         endHhmm = parsed.end_hhmm;
         downloadLimitKbs = parsed.download_limit_kbs;
         uploadLimitKbs = parsed.upload_limit_kbs;
-        wanPort = parsed.wan_port === 1 ? 'WAN1' : parsed.wan_port === 2 ? 'WAN2' : null;
+        wanPort = parseWanPortValue(parsed.wan_port);
         const resolvedMacs = parsed.mac_tokens
           .map((tok) => sanitizer.resolveMacToken(tok))
           .filter((m): m is string => Boolean(m));

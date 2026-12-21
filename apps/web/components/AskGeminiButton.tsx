@@ -13,7 +13,7 @@ export interface ProposedActionClient {
   ip?: string | null;
   downloadLimitKbs?: number;
   uploadLimitKbs?: number;
-  wanPort?: 1 | 2 | 'WAN1' | 'WAN2';
+  wanPort?: number | string;
   dhcpReserved?: boolean;
   alertId?: number;
   newCustomLabel?: string;
@@ -23,7 +23,7 @@ interface ExplanationPayload {
   scopeType: string;
   scopeKey: string;
   verdict: 'benign' | 'watch' | 'action_needed' | 'info';
-  lanOrWan: 'lan_only' | 'wan1' | 'wan2' | 'mixed' | null;
+  lanOrWan: 'lan_only' | 'wan1' | 'wan2' | 'wan3' | 'wan4' | 'mixed' | null;
   titleAr: string;
   explanationAr: string;
   recommendedAction: ProposedActionClient | null;
@@ -211,10 +211,8 @@ export function AskGeminiButton({
                       <bdi>
                         {data.lanOrWan === 'lan_only'
                           ? 'LAN-Only'
-                          : data.lanOrWan === 'wan1'
-                          ? 'WAN1'
-                          : data.lanOrWan === 'wan2'
-                          ? 'WAN2'
+                          : /^wan\d+$/i.test(data.lanOrWan)
+                          ? data.lanOrWan.toUpperCase()
                           : 'LAN+WAN'}
                       </bdi>
                     </span>

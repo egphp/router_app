@@ -51,7 +51,7 @@ export interface SecurityTriageVerdict {
 
 export interface StructuredAiExplanation {
   verdict: 'benign' | 'watch' | 'action_needed' | 'info';
-  lan_or_wan?: 'lan_only' | 'wan1' | 'wan2' | 'mixed' | null;
+  lan_or_wan?: 'lan_only' | 'wan1' | 'wan2' | 'wan3' | 'wan4' | 'mixed' | null;
   title_ar: string;
   explanation_ar: string;
   recommended_action: {
@@ -60,7 +60,7 @@ export interface StructuredAiExplanation {
     mac_token?: string;
     download_limit_kbs?: number;
     upload_limit_kbs?: number;
-    wan_port?: 1 | 2;
+    wan_port?: number;
   };
   model_used: string;
 }
@@ -74,7 +74,7 @@ export interface ParsedNaturalQosSchedule {
   mac_tokens: string[];
   download_limit_kbs: number;
   upload_limit_kbs: number;
-  wan_port: 1 | 2 | null;
+  wan_port: number | null;
   summary_ar: string;
 }
 
@@ -347,7 +347,7 @@ export async function generateStructuredExplanation(
         type: 'object',
         properties: {
           verdict: { type: 'string', enum: ['benign', 'watch', 'action_needed', 'info'] },
-          lan_or_wan: { type: 'string', enum: ['lan_only', 'wan1', 'wan2', 'mixed'] },
+          lan_or_wan: { type: 'string', enum: ['lan_only', 'wan1', 'wan2', 'wan3', 'wan4', 'mixed'] },
           title_ar: { type: 'string' },
           explanation_ar: { type: 'string' },
           recommended_action: {
@@ -361,7 +361,7 @@ export async function generateStructuredExplanation(
               mac_token: { type: 'string' },
               download_limit_kbs: { type: 'number' },
               upload_limit_kbs: { type: 'number' },
-              wan_port: { type: 'number', enum: [1, 2] },
+              wan_port: { type: 'number', enum: [1, 2, 3, 4] },
             },
             required: ['kind'],
           },
@@ -448,7 +448,7 @@ Available device tokens: ${availableDeviceTokensJson}`,
       : [],
     download_limit_kbs: Math.max(0, Math.min(128_000, Math.round(Number(parsed.download_limit_kbs ?? 1024)))),
     upload_limit_kbs: Math.max(0, Math.min(128_000, Math.round(Number(parsed.upload_limit_kbs ?? 256)))),
-    wan_port: wanRaw === 1 || wanRaw === 2 ? wanRaw : null,
+    wan_port: Number.isInteger(wanRaw) && wanRaw >= 1 && wanRaw <= 8 ? wanRaw : null,
     summary_ar: String(parsed.summary_ar || 'تم تحويل الوصف إلى قاعدة جدولة زمنية.'),
   };
 }

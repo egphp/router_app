@@ -36,6 +36,7 @@
   --coral-soft: oklch(0.74 0.18 25 / 0.18);
   --rose: oklch(0.78 0.13 340);
   --ice: oklch(0.88 0.10 230);
+  --ice-soft: oklch(0.88 0.10 230 / 0.18);
 
   /* Text */
   --text: oklch(0.96 0.015 80);   /* warm cream */
@@ -197,6 +198,7 @@ h1, h2, .display {
   .chip-peach    { color: var(--peach);    background: var(--peach-soft);    border-color: oklch(0.82 0.13 50  / 0.35); }
   .chip-mint     { color: var(--mint);     background: var(--mint-soft);     border-color: oklch(0.85 0.13 165 / 0.35); }
   .chip-lavender { color: var(--lavender); background: var(--lavender-soft); border-color: oklch(0.78 0.14 295 / 0.35); }
+  .chip-ice      { color: var(--ice);      background: var(--ice-soft);      border-color: oklch(0.88 0.10 230 / 0.35); }
   .chip-sun      { color: var(--sun);      background: var(--sun-soft);      border-color: oklch(0.88 0.14 90  / 0.35); }
   .chip-coral    { color: var(--coral);    background: var(--coral-soft);    border-color: oklch(0.74 0.18 25  / 0.35); }
   .chip-muted    { color: var(--text-3);   background: oklch(1 0 0 / 0.04);  border-color: oklch(1 0 0 / 0.08); }

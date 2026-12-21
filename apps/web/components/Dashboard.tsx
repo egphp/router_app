@@ -170,7 +170,7 @@ export function Dashboard() {
             icon={<Download size={16} strokeWidth={2.2} />}
             tone="peach"
             title={
-              `Internet WAN1 + WAN2${wanSince ? ` (since ${wanSince})` : ''}: ↓ ${formatBytes(wanDown)} · ↑ ${formatBytes(wanUp)}.\n` +
+              `Internet Multi-WAN${wanSince ? ` (since ${wanSince})` : ''}: ↓ ${formatBytes(wanDown)} · ↑ ${formatBytes(wanUp)}.\n` +
               `Client devices (excluding local cameras & repeaters): ↓ ${formatBytes(todayDown)} · ↑ ${formatBytes(todayUp)}.`
             }
           />

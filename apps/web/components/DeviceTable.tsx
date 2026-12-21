@@ -4,7 +4,7 @@ import { useEffect, useMemo, useState } from 'react';
 import useSWR from 'swr';
 import { fetcher } from '../lib/fetcher';
 import { formatBps, formatBytes, formatMacShort, categoryIcon, timeAgo } from '../lib/format';
-import { formatDevicePolicyBadge, formatSpeedLimitKbs } from '../lib/control-format';
+import { formatDevicePolicyBadge, formatSpeedLimitKbs, getWanVisual } from '../lib/control-format';
 import { usePersistedState } from '../lib/usePersistedState';
 import { useTableSort, sortNum, sortStr, type SortDir } from '../lib/useTableSort';
 import { DeviceControlModal } from './DeviceControlModal';
@@ -42,9 +42,15 @@ interface DeviceRow {
 }
 
 type SortKey = 'name' | 'limit' | 'down' | 'up' | 'today' | 'total' | 'last_seen';
-type Filter = 'all' | 'online' | 'offline' | 'limited' | 'reserved' | 'wan1' | 'wan2' | 'quarantined' | 'new';
+type BaseFilter = 'all' | 'online' | 'offline' | 'limited' | 'reserved' | 'quarantined' | 'new';
+type Filter = BaseFilter | `wan${number}`;
 
-const VALID_FILTERS = new Set<Filter>(['all', 'online', 'offline', 'limited', 'reserved', 'wan1', 'wan2', 'quarantined', 'new']);
+const BASE_FILTERS = new Set<string>(['all', 'online', 'offline', 'limited', 'reserved', 'quarantined', 'new']);
+
+function isValidFilter(value: string | null): value is Filter {
+  if (!value) return false;
+  return BASE_FILTERS.has(value) || /^wan[1-8]$/.test(value);
+}
 
 export function DeviceTable() {
   const { data, mutate } = useSWR<{ devices: DeviceRow[] }>('/api/devices?live=1', fetcher, {
@@ -53,6 +59,11 @@ export function DeviceTable() {
     refreshWhenOffline: false,
     keepPreviousData: true,
   });
+  const { data: netCtrl } = useSWR<{ wan_ports?: Array<{ wan_id: number; wan_name: string }> }>(
+    '/api/network-control',
+    fetcher,
+    { refreshInterval: 30000, keepPreviousData: true },
+  );
   const { sort, onSort, setSort, indicator } = useTableSort<SortKey>(
     'tenda.devices.sort', { key: 'today', dir: 'desc' }
   );
@@ -63,11 +74,27 @@ export function DeviceTable() {
 
   useEffect(() => {
     if (typeof window === 'undefined') return;
-    const param = new URLSearchParams(window.location.search).get('filter') as Filter | null;
-    if (param && VALID_FILTERS.has(param)) {
+    const rawParam = new URLSearchParams(window.location.search).get('filter');
+    const param = rawParam ? rawParam.trim().toLowerCase() : null;
+    if (isValidFilter(param)) {
       setFilter(param);
     }
   }, [setFilter]);
+
+  const wanFilterOptions = useMemo(() => {
+    const names = new Set<string>();
+    for (const p of netCtrl?.wan_ports ?? []) {
+      if (p?.wan_name) names.add(p.wan_name.toUpperCase());
+    }
+    for (const d of data?.devices ?? []) {
+      if (d.wan_port) names.add(d.wan_port.toUpperCase());
+    }
+    if (names.size === 0) {
+      names.add('WAN1');
+      names.add('WAN2');
+    }
+    return [...names].sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
+  }, [netCtrl, data]);
 
   const editingDevice = useMemo(
     () => (editingMac ? (data?.devices ?? []).find((d) => d.mac === editingMac) ?? null : null),
@@ -80,8 +107,10 @@ export function DeviceTable() {
     if (filter === 'offline') list = list.filter((d) => d.online !== 1);
     if (filter === 'limited') list = list.filter((d) => (d.download_limit_kbs ?? 0) > 0 || (d.upload_limit_kbs ?? 0) > 0);
     if (filter === 'reserved') list = list.filter((d) => d.reserved === 1);
-    if (filter === 'wan1') list = list.filter((d) => (d.wan_port ?? '').toUpperCase() === 'WAN1');
-    if (filter === 'wan2') list = list.filter((d) => (d.wan_port ?? '').toUpperCase() === 'WAN2');
+    if (/^wan[1-8]$/.test(filter)) {
+      const wantWan = filter.toUpperCase();
+      list = list.filter((d) => (d.wan_port ?? '').toUpperCase() === wantWan);
+    }
     if (filter === 'quarantined') list = list.filter((d) => d.auto_qos_state === 'applied' || d.auto_qos_state === 'pending');
     if (filter === 'new') list = list.filter((d) => d.is_new === 1);
     if (search) {
@@ -184,8 +213,11 @@ export function DeviceTable() {
           <option value="offline">Offline</option>
           <option value="limited">Speed limited</option>
           <option value="reserved">Reserved IP</option>
-          <option value="wan1">Pinned: WAN1</option>
-          <option value="wan2">Pinned: WAN2</option>
+          {wanFilterOptions.map((wanName) => (
+            <option key={wanName} value={wanName.toLowerCase()}>
+              Pinned: {wanName}
+            </option>
+          ))}
           <option value="quarantined">Auto-SD (New)</option>
           <option value="new">New</option>
         </select>
@@ -450,7 +482,7 @@ function DevicePolicyBadges({ device, onOpen }: { device: DeviceRow; onOpen: () 
         <span
           className={clsx(
             'chip !py-0.5 !px-2 !text-[10px] font-mono tabular-nums whitespace-nowrap',
-            wan === 'WAN1' ? 'chip-mint' : 'chip-lavender',
+            getWanVisual(wan).chip,
           )}
         >
           <Globe size={10} />

@@ -20,13 +20,15 @@ import {
   type AutoQosAppliedOutcome,
 } from './traffic-control.js';
 import {
-  FALLBACK_SSH_WAN2_INTERNAL_PORT,
+  DEFAULT_SSH_INTERNAL_PORT,
+  MAX_DYNAMIC_WAN_PORTS,
   SshLocalRelay,
   evaluateSshSelfHeal,
+  fallbackSshInternalPortForWan,
   getSshAccessConfig,
   isLocalIpv4,
   probeWanPublicIps,
-  resolveSymmetricSshVips,
+  resolveMultiWanSshVips,
   syncPortMappingsToDb,
 } from './wan-public-ip.js';
 
@@ -52,7 +54,7 @@ export class Sampler {
   private thresholds: ThresholdAlertMonitor;
   private telemetry: RouterTelemetry | null = null;
   private reservedMacs = new Set<string>();
-  private sshRelay = new SshLocalRelay();
+  private sshRelays = new Map<number, SshLocalRelay>();
 
   private insertRouterState: Database.Statement;
   private upsertReservation: Database.Statement;
@@ -133,7 +135,10 @@ export class Sampler {
     if (this.reservationTimer) { clearInterval(this.reservationTimer); this.reservationTimer = null; }
     if (this.rollupTimer) { clearInterval(this.rollupTimer); this.rollupTimer = null; }
     if (this.logPullTimer) { clearInterval(this.logPullTimer); this.logPullTimer = null; }
-    void this.sshRelay.stop().catch(() => {});
+    for (const relay of this.sshRelays.values()) {
+      void relay.stop().catch(() => {});
+    }
+    this.sshRelays.clear();
   }
 
   isRunning(): boolean {
@@ -158,7 +163,6 @@ export class Sampler {
       let mappings = await this.router.getPortMappings({ throwOnError: true });
       const sshCfg = getSshAccessConfig(this.db, this.router.getHost());
       if (sshCfg.enabled && sshCfg.targetIp) {
-        const vips = resolveSymmetricSshVips(sshCfg.targetIp);
         const wanBindings = (
           this.db
             .prepare(`SELECT ip, wan_port, rule_enabled FROM router_wan_bindings`)
@@ -171,6 +175,7 @@ export class Sampler {
           .prepare(`SELECT wan_id FROM router_wan_ports WHERE status IN ('wired', 'connected')`)
           .all() as Array<{ wan_id: number }>;
         const activeWanIds = new Set<number>(activePorts.map((p) => Number(p.wan_id)));
+        const vips = resolveMultiWanSshVips(sshCfg.targetIp, activeWanIds);
 
         const heal = evaluateSshSelfHeal({
           sshCfg,
@@ -181,12 +186,17 @@ export class Sampler {
           activeWanIds,
         });
         if (heal.needsRepair) {
-          log.info('sampler: self-healing Dual-WAN SSH config', { reasons: heal.reasons });
+          log.info('sampler: self-healing Multi-WAN SSH config', {
+            reasons: heal.reasons,
+            activeWanIds: [...activeWanIds].sort((a, b) => a - b),
+          });
           await this.router.configureSshPortMapping({
             enabled: true,
             targetIp: sshCfg.targetIp,
-            wan1TargetIp: vips.wan1Ip,
-            wan2TargetIp: vips.wan2Ip,
+            wan1TargetIp: vips.ipByWan[1] ?? vips.wan1Ip,
+            wan2TargetIp: vips.ipByWan[2] ?? vips.wan2Ip,
+            wanTargetIps: vips.ipByWan,
+            wanIds: activeWanIds.size > 0 ? [...activeWanIds].sort((a, b) => a - b) : [1, 2],
             externalPort: sshCfg.externalPort,
           });
           mappings = await this.router.getPortMappings({ throwOnError: true });
@@ -209,23 +219,43 @@ export class Sampler {
   async reconcileSshRelay(mappings?: Awaited<ReturnType<RouterClient['getPortMappings']>>): Promise<void> {
     const sshCfg = getSshAccessConfig(this.db, this.router.getHost());
     const list = mappings ?? (await this.router.getPortMappings());
-    const needsFallbackRelay =
-      sshCfg.enabled &&
-      Boolean(sshCfg.targetIp) &&
-      isLocalIpv4(sshCfg.targetIp) &&
-      list.some(
-        (m) =>
+    const fallbackPorts = new Set<number>();
+    for (let wanId = 2; wanId <= MAX_DYNAMIC_WAN_PORTS; wanId++) {
+      fallbackPorts.add(fallbackSshInternalPortForWan(wanId));
+    }
+
+    const neededPorts = new Set<number>();
+    if (sshCfg.enabled && sshCfg.targetIp && isLocalIpv4(sshCfg.targetIp)) {
+      for (const m of list) {
+        if (
           m.enabled &&
           m.serverIp === sshCfg.targetIp &&
-          m.internalPort === FALLBACK_SSH_WAN2_INTERNAL_PORT,
-      );
-
-    if (needsFallbackRelay) {
-      if (!this.sshRelay.isRunning()) {
-        await this.sshRelay.start();
+          m.internalPort !== DEFAULT_SSH_INTERNAL_PORT &&
+          fallbackPorts.has(m.internalPort)
+        ) {
+          neededPorts.add(m.internalPort);
+        }
       }
-    } else if (this.sshRelay.isRunning()) {
-      await this.sshRelay.stop();
+    }
+
+    for (const port of neededPorts) {
+      let relay = this.sshRelays.get(port);
+      if (!relay) {
+        relay = new SshLocalRelay(port);
+        this.sshRelays.set(port, relay);
+      }
+      if (!relay.isRunning()) {
+        await relay.start();
+      }
+    }
+
+    for (const [port, relay] of [...this.sshRelays.entries()]) {
+      if (!neededPorts.has(port)) {
+        if (relay.isRunning()) {
+          await relay.stop();
+        }
+        this.sshRelays.delete(port);
+      }
     }
   }
 

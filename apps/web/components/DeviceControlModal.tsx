@@ -26,6 +26,7 @@ import {
   UPLOAD_SPEED_PRESETS,
   formatMbpsEquivalent,
   formatSpeedLimitKbs,
+  getWanVisual,
   kbsToMbps,
   mbpsToKbs,
   suggestIpGroupName,
@@ -290,13 +291,14 @@ export function DeviceControlPanel({
                 Router Speed &amp; Multi-WAN Control
               </div>
               <div className="text-xs" style={{ color: 'var(--text-3)' }}>
-                تحكم مباشر في سرعة التحميل/الرفع وتوجيه خط الإنترنت (<span dir="ltr">WAN1 / WAN2</span>) على الراوتر
+                تحكم مباشر في سرعة التحميل/الرفع وتوجيه خط الإنترنت (
+                <span dir="ltr">{wanOptions.map((w) => w.wan_name).join(' / ')}</span>) على الراوتر
               </div>
             </div>
           </div>
 
           <div className="flex items-center gap-2 flex-wrap" dir="ltr">
-            <span className={clsx('chip tabular-nums', wanPort === 'WAN1' ? 'chip-mint' : wanPort === 'WAN2' ? 'chip-lavender' : 'chip-muted')}>
+            <span className={clsx('chip tabular-nums', wanPort === 'auto' ? 'chip-muted' : getWanVisual(wanPort).chip)}>
               <Globe size={11} />
               {wanPort === 'auto' ? 'WAN: Auto' : wanPort}
             </span>
@@ -498,7 +500,12 @@ export function DeviceControlPanel({
           )}
         </div>
 
-        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+        <div
+          className={clsx(
+            'grid grid-cols-1 gap-2',
+            wanOptions.length >= 3 ? 'sm:grid-cols-2 lg:grid-cols-4' : 'sm:grid-cols-3',
+          )}
+        >
           <button
             type="button"
             disabled={!canEditWan || saving}
@@ -525,8 +532,9 @@ export function DeviceControlPanel({
             const code = w.wan_name.toUpperCase();
             const active = wanPort === code;
             const connected = w.status === 'wired' || w.status === 'connected';
-            const accentVar = w.wan_id === 1 ? 'var(--mint)' : 'var(--lavender)';
-            const softVar = w.wan_id === 1 ? 'var(--mint-soft)' : 'var(--lavender-soft)';
+            const visual = getWanVisual(w.wan_id);
+            const accentVar = visual.color;
+            const softVar = visual.soft;
             return (
               <button
                 key={code}
@@ -570,7 +578,7 @@ export function DeviceControlPanel({
               <div className="flex items-center gap-1.5 text-[11px]" dir="ltr">
                 <span className="chip chip-muted !py-0.5 !px-2 !text-[10px] font-mono">1. IP Group</span>
                 <span style={{ color: 'var(--text-3)' }}>→</span>
-                <span className={clsx('chip !py-0.5 !px-2 !text-[10px] font-mono', wanPort === 'WAN1' ? 'chip-mint' : 'chip-lavender')}>
+                <span className={clsx('chip !py-0.5 !px-2 !text-[10px] font-mono', getWanVisual(wanPort).chip)}>
                   2. Multi-WAN → {wanPort}
                 </span>
               </div>

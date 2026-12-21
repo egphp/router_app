@@ -138,7 +138,7 @@ export interface RouterWanPortState {
 
 export interface RouterPortMappingRule {
   id: number;
-  /** 1-based WAN ID (`1` = WAN1, `2` = WAN2). */
+  /** 1-based WAN ID (`1` = WAN1, `2` = WAN2, `3` = WAN3, ...). */
   wanId: number;
   serverIp: string;
   internalPort: number;
@@ -156,6 +156,8 @@ export interface SshExternalAccessState {
   wan1Active: boolean;
   wan2Active: boolean;
   wan2InternalPort: number | null;
+  activeWans?: number[];
+  wanInternalPorts?: Record<number, number>;
   dmzDisabled: boolean;
 }
 

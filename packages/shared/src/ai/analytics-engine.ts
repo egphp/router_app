@@ -12,7 +12,7 @@ import {
 import { ALLOWED_READONLY_SCHEMA_SUMMARY, executeReadOnlySql } from './readonly-sql.js';
 import { PiiSessionSanitizer } from './sanitizer.js';
 
-export type LanOrWanAttribution = 'lan_only' | 'wan1' | 'wan2' | 'mixed';
+export type LanOrWanAttribution = 'lan_only' | 'wan1' | 'wan2' | 'wan3' | 'wan4' | 'mixed';
 
 export interface ProposedRouterAction {
   id: string;
@@ -23,7 +23,7 @@ export interface ProposedRouterAction {
   ip?: string;
   downloadLimitKbs?: number;
   uploadLimitKbs?: number;
-  wanPort?: 1 | 2;
+  wanPort?: number;
   dhcpReserved?: boolean;
   alertId?: number;
   newCustomLabel?: string;
@@ -165,17 +165,30 @@ export function correlateDeviceWindowLanOrWan(
 
     const wan1Bytes = Number(wanRows.find((r) => r.wan_id === 1)?.total_bytes ?? 0);
     const wan2Bytes = Number(wanRows.find((r) => r.wan_id === 2)?.total_bytes ?? 0);
-    const totalWan = wan1Bytes + wan2Bytes;
+    const totalWan = wanRows.reduce((acc, r) => acc + Number(r.total_bytes ?? 0), 0);
     const ratio = totalWan / Math.max(1, deviceBytesTotal);
 
     if (deviceBytesTotal >= 50 * 1024 * 1024 && ratio < 0.18) {
       return { attribution: 'lan_only', wan1Bytes, wan2Bytes, wanCoverageRatio: ratio };
     }
-    if (wan1Bytes > wan2Bytes * 2.2 && wan1Bytes > 10 * 1024 * 1024) {
-      return { attribution: 'wan1', wan1Bytes, wan2Bytes, wanCoverageRatio: ratio };
-    }
-    if (wan2Bytes > wan1Bytes * 2.2 && wan2Bytes > 10 * 1024 * 1024) {
-      return { attribution: 'wan2', wan1Bytes, wan2Bytes, wanCoverageRatio: ratio };
+    const sortedWans = [...wanRows]
+      .map((r) => ({ wanId: Number(r.wan_id), bytes: Number(r.total_bytes ?? 0) }))
+      .sort((a, b) => b.bytes - a.bytes);
+    const topWan = sortedWans[0];
+    const otherWansBytes = totalWan - (topWan?.bytes ?? 0);
+    if (
+      topWan &&
+      topWan.wanId >= 1 &&
+      topWan.wanId <= 4 &&
+      topWan.bytes > otherWansBytes * 2.2 &&
+      topWan.bytes > 10 * 1024 * 1024
+    ) {
+      return {
+        attribution: `wan${topWan.wanId}` as LanOrWanAttribution,
+        wan1Bytes,
+        wan2Bytes,
+        wanCoverageRatio: ratio,
+      };
     }
     return { attribution: 'mixed', wan1Bytes, wan2Bytes, wanCoverageRatio: ratio };
   } catch {
@@ -1249,7 +1262,7 @@ ${JSON.stringify(liveSnapSanitized)}`;
           mac_token: { type: 'string', description: 'Device token such as DEV_01.' },
           download_limit_kbs: { type: 'number', description: 'Download cap in KB/s (0=unlimited, 256=SD, 2048=HD).' },
           upload_limit_kbs: { type: 'number', description: 'Upload cap in KB/s (0=unlimited, 64=SD, 512=HD).' },
-          wan_port: { type: 'number', enum: [1, 2], description: 'Target WAN port (1 or 2).' },
+          wan_port: { type: 'number', enum: [1, 2, 3, 4], description: 'Target WAN port (1, 2, 3, or 4).' },
           alert_id: { type: 'number', description: 'Alert ID if dismissing an alert.' },
         },
         required: ['kind', 'label_ar'],

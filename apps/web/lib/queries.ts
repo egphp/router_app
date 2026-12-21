@@ -117,6 +117,8 @@ export interface NetworkControlSummary {
     wan1_active: boolean;
     wan2_active: boolean;
     wan2_internal_port: number | null;
+    active_wans: number[];
+    wan_internal_ports: Record<number, number>;
   };
 }
 
@@ -286,6 +288,12 @@ export function getLatestDevices(): DeviceRow[] {
   });
 }
 
+function isSshWanVipIp(ip: string): boolean {
+  if (!net.isIPv4(ip)) return false;
+  const lastOctet = Number(ip.split('.')[3]);
+  return Number.isInteger(lastOctet) && lastOctet >= 241 && lastOctet <= 248;
+}
+
 function detectDefaultLanIp(): string {
   const routerHost = (process.env.ROUTER_HOST ?? '').trim();
   const prefix = net.isIPv4(routerHost) ? routerHost.split('.').slice(0, 3).join('.') + '.' : null;
@@ -295,7 +303,7 @@ function detectDefaultLanIp(): string {
     if (!entries) continue;
     for (const addr of entries) {
       if (addr.internal || addr.family !== 'IPv4') continue;
-      if (addr.netmask === '255.255.255.255' || addr.address.endsWith('.241') || addr.address.endsWith('.242')) continue;
+      if (addr.netmask === '255.255.255.255' || isSshWanVipIp(addr.address)) continue;
       const [a, b] = addr.address.split('.').map(Number);
       const isPrivate = a === 10 || (a === 192 && b === 168) || (a === 172 && b !== undefined && b >= 16 && b <= 31);
       if (!isPrivate) continue;
@@ -342,7 +350,7 @@ export function getNetworkControlSummary(): NetworkControlSummary {
            p.up_flux_bps, p.down_flux_bps, p.updated_at,
            (
              SELECT COUNT(*) FROM router_wan_bindings wb
-             WHERE wb.wan_port = p.wan_name AND wb.rule_enabled = 1 AND wb.inherited_from_range = 0 AND LOWER(COALESCE(wb.ip_group_name, '')) NOT IN ('ssh_wan1', 'ssh_wan2')
+             WHERE wb.wan_port = p.wan_name AND wb.rule_enabled = 1 AND wb.inherited_from_range = 0 AND LOWER(COALESCE(wb.ip_group_name, '')) NOT LIKE 'ssh_wan%'
            ) AS pinned_device_count
     FROM router_wan_ports p
     ORDER BY p.wan_id ASC
@@ -351,7 +359,7 @@ export function getNetworkControlSummary(): NetworkControlSummary {
   const counts = conn.prepare(`
     SELECT
       (SELECT COUNT(*) FROM router_qos_limits WHERE download_limit_kbs > 0 OR upload_limit_kbs > 0) AS limited_count,
-      (SELECT COUNT(*) FROM router_wan_bindings WHERE rule_enabled = 1 AND inherited_from_range = 0 AND LOWER(COALESCE(ip_group_name, '')) NOT IN ('ssh_wan1', 'ssh_wan2')) AS pinned_count,
+      (SELECT COUNT(*) FROM router_wan_bindings WHERE rule_enabled = 1 AND inherited_from_range = 0 AND LOWER(COALESCE(ip_group_name, '')) NOT LIKE 'ssh_wan%') AS pinned_count,
       (SELECT COUNT(*) FROM dhcp_reservations) AS reserved_count,
       (SELECT COUNT(*) FROM device_auto_qos WHERE state IN ('pending', 'applied')) AS quarantined_count
   `).get() as { limited_count: number; pinned_count: number; reserved_count: number; quarantined_count: number };
@@ -380,26 +388,37 @@ export function getNetworkControlSummary(): NetworkControlSummary {
   let wan1Active = false;
   let wan2Active = false;
   let wan2InternalPort: number | null = null;
+  const activeWanSet = new Set<number>();
+  const wanInternalPorts: Record<number, number> = {};
   try {
     if (sshTargetIp) {
       const sshPrefix = sshTargetIp.split('.').slice(0, 3).join('.');
-      const wan1Vip = `${sshPrefix}.241`;
-      const wan2Vip = `${sshPrefix}.242`;
+      const managedIps = [
+        sshTargetIp,
+        ...Array.from({ length: 8 }, (_, idx) => `${sshPrefix}.${241 + idx}`),
+      ];
+      const placeholders = managedIps.map(() => '?').join(', ');
       const pmRows = conn.prepare(`
         SELECT wan_id, internal_port, external_port, enabled
         FROM router_port_mappings
-        WHERE server_ip IN (?, ?, ?) AND external_port = ? AND enabled = 1
-      `).all(sshTargetIp, wan1Vip, wan2Vip, sshExternalPort) as Array<{
+        WHERE server_ip IN (${placeholders}) AND external_port = ? AND enabled = 1
+      `).all(...managedIps, sshExternalPort) as Array<{
         wan_id: number;
         internal_port: number;
         external_port: number;
         enabled: number;
       }>;
       for (const pm of pmRows) {
-        if (Number(pm.wan_id) === 1) wan1Active = true;
-        if (Number(pm.wan_id) === 2) {
+        const wId = Number(pm.wan_id);
+        const intPort = Number(pm.internal_port);
+        if (Number.isInteger(wId) && wId >= 1) {
+          activeWanSet.add(wId);
+          wanInternalPorts[wId] = intPort;
+        }
+        if (wId === 1) wan1Active = true;
+        if (wId === 2) {
           wan2Active = true;
-          wan2InternalPort = Number(pm.internal_port);
+          wan2InternalPort = intPort;
         }
       }
     }
@@ -452,6 +471,8 @@ export function getNetworkControlSummary(): NetworkControlSummary {
       wan1_active: wan1Active,
       wan2_active: wan2Active,
       wan2_internal_port: wan2InternalPort,
+      active_wans: [...activeWanSet].sort((a, b) => a - b),
+      wan_internal_ports: wanInternalPorts,
     },
   };
 }
@@ -1153,8 +1174,8 @@ export interface AnomalyItem {
   bytes: number;
   baseline: number;
   z: number;
-  lan_or_wan: 'lan_only' | 'wan1' | 'wan2' | 'mixed' | 'unknown';
-  wan_port: 'WAN1' | 'WAN2' | null;
+  lan_or_wan: 'lan_only' | 'wan1' | 'wan2' | 'wan3' | 'wan4' | 'mixed' | 'unknown';
+  wan_port: string | null;
 }
 
 /**
@@ -1250,7 +1271,7 @@ export function getAnomalies(threshold = 3): AnomalyItem[] {
       try {
         const corr = correlateDeviceWindowLanOrWan(conn, bytes, Number(r.hour_ts), Number(r.hour_ts) + HOUR);
         lanOrWan = corr.attribution;
-        wanPort = corr.attribution === 'wan1' ? 'WAN1' : corr.attribution === 'wan2' ? 'WAN2' : null;
+        wanPort = /^wan\d+$/i.test(corr.attribution) ? corr.attribution.toUpperCase() : null;
       } catch {
         // Safe fallback if WAN tables are empty
       }

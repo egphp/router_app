@@ -331,10 +331,11 @@ export class TelegramNotifier {
         uploadLimitKbs: Number(parts[3]),
       };
     } else if (parts[0] === 'wan' && parts.length >= 3) {
+      const wanNum = Number(parts[2]);
       action = {
         kind: 'move_wan',
         mac: parts[1],
-        wanPort: Number(parts[2]) === 2 ? 2 : 1,
+        wanPort: Number.isInteger(wanNum) && wanNum >= 1 && wanNum <= 8 ? wanNum : 1,
       };
     } else if (parts[0] === 'dis' && parts.length >= 2) {
       action = {

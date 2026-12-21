@@ -13,8 +13,8 @@ interface Anomaly {
   bytes: number;
   baseline: number;
   z: number;
-  lan_or_wan?: 'lan_only' | 'wan1' | 'wan2' | 'mixed' | 'unknown';
-  wan_port?: 'WAN1' | 'WAN2' | null;
+  lan_or_wan?: 'lan_only' | 'wan1' | 'wan2' | 'wan3' | 'wan4' | 'mixed' | 'unknown';
+  wan_port?: string | null;
 }
 
 export function AnomaliesCard() {
@@ -46,10 +46,8 @@ export function AnomaliesCard() {
             ? 'LAN-Only'
             : a.wan_port
             ? a.wan_port
-            : a.lan_or_wan === 'wan1'
-            ? 'WAN1'
-            : a.lan_or_wan === 'wan2'
-            ? 'WAN2'
+            : a.lan_or_wan && /^wan\d+$/i.test(a.lan_or_wan)
+            ? a.lan_or_wan.toUpperCase()
             : a.lan_or_wan === 'mixed'
             ? 'LAN+WAN'
             : null;

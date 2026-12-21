@@ -444,5 +444,34 @@ describe('/api/devices/[mac]/control & /api/network-control routes', () => {
     const refreshResp = await postNetworkControlRoute(refreshReq);
     assert.equal(refreshResp.status, 200);
     assert.equal(refreshPublicIpsCount, 1);
+
+    // Dynamic WAN3 visibility: exposes WAN3 public IP, DDNS, active_wans, and excludes ssh_wan3 from pinned counts
+    const db = getDb();
+    const now = Date.now();
+    db.prepare(`
+      INSERT INTO router_wan_ports (
+        wan_id, wan_name, status, wan_type, wan_ip, wan_gateway, up_flux_bps, down_flux_bps,
+        public_ip, public_ip_checked_at, public_ip_changed_at,
+        ddns_fqdn, ddns_synced_ip, ddns_synced_at, ddns_last_error,
+        updated_at
+      )
+      VALUES (3, 'WAN3', 'wired', 'static', '192.168.8.17', '192.168.8.1', 1000, 2000, '41.44.88.12', ?, ?, 'w3-dynamic001.example.net', '41.44.88.12', ?, NULL, ?)
+    `).run(now, now, now, now);
+    db.prepare(`
+      INSERT INTO router_wan_bindings (ip, wan_port, rule_id, rule_enabled, ip_group_id, ip_group_name, start_ip, end_ip, inherited_from_range, updated_at)
+      VALUES ('192.168.0.243', 'WAN3', 99, 1, 99, 'ssh_wan3', '192.168.0.243', '192.168.0.243', 0, ?)
+    `).run(now);
+    db.prepare(`
+      INSERT INTO router_port_mappings (id, wan_id, server_ip, internal_port, external_port, protocol, enabled, updated_at)
+      VALUES (3, 3, '192.168.0.243', 22, 22222, 1, 1, ?)
+    `).run(now);
+
+    const triSummary = getNetworkControlSummary();
+    assert.equal(triSummary.wan_ports.length, 3);
+    assert.equal(triSummary.wan_ports[2]?.wan_name, 'WAN3');
+    assert.equal(triSummary.wan_ports[2]?.public_ip, '41.44.88.12');
+    assert.equal(triSummary.wan_ports[2]?.ddns_fqdn, 'w3-dynamic001.example.net');
+    assert.equal(triSummary.wan_ports[2]?.pinned_device_count, 0);
+    assert.deepEqual(triSummary.ssh_access.active_wans, [1, 2, 3]);
   });
 });

@@ -87,3 +87,28 @@ export function suggestIpGroupName(labelHint: string | null | undefined, ip: str
   if (!octets) return 'dev_host';
   return `dev_${octets}`.slice(0, 16).replace(/_+$/g, '');
 }
+
+const WAN_PALETTE = [
+  { color: 'var(--mint)', soft: 'var(--mint-soft)', chip: 'chip-mint' },
+  { color: 'var(--lavender)', soft: 'var(--lavender-soft)', chip: 'chip-lavender' },
+  { color: 'var(--ice)', soft: 'var(--ice-soft)', chip: 'chip-ice' },
+  { color: 'var(--sun)', soft: 'var(--sun-soft)', chip: 'chip-sun' },
+] as const;
+
+export function getWanVisual(wanIdOrName: number | string | null | undefined): {
+  color: string;
+  soft: string;
+  chip: string;
+} {
+  let wanId = 0;
+  if (typeof wanIdOrName === 'number' && Number.isInteger(wanIdOrName) && wanIdOrName >= 1) {
+    wanId = wanIdOrName;
+  } else if (typeof wanIdOrName === 'string') {
+    const m = wanIdOrName.trim().match(/(\d+)$/);
+    if (m) wanId = Number(m[1]);
+  }
+  if (wanId <= 0) {
+    return { color: 'var(--text-3)', soft: 'oklch(1 0 0 / 0.04)', chip: 'chip-muted' };
+  }
+  return WAN_PALETTE[(wanId - 1) % WAN_PALETTE.length]!;
+}

@@ -86,9 +86,13 @@ export async function applyProposedRouterAction(
   }
 
   if (kind === 'move_wan') {
-    const wanNum = Number(action.wanPort);
-    if (wanNum !== 1 && wanNum !== 2) {
-      return { ok: false, summaryAr: '', error: 'wanPort must be 1 or 2' };
+    const rawWan: unknown = action.wanPort;
+    const wanNum =
+      typeof rawWan === 'string' && /^wan(\d+)$/i.test(rawWan.trim())
+        ? Number(rawWan.trim().slice(3))
+        : Number(rawWan);
+    if (!Number.isInteger(wanNum) || wanNum < 1 || wanNum > 8) {
+      return { ok: false, summaryAr: '', error: 'wanPort must be a valid WAN port number (1..8)' };
     }
     if (!ip || !isValidLanIpv4(ip)) {
       return { ok: false, summaryAr: '', error: 'Device has no active LAN IPv4 address yet' };

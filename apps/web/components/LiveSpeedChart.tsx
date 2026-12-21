@@ -50,14 +50,15 @@ export function LiveSpeedChart() {
 
   const latest = speeds[speeds.length - 1] ?? null;
   const latestAgeSec = latest ? Math.max(0, Math.round((Date.now() - latest.ts) / 1000)) : null;
+  const wanLines = data?.direct?.wan_lines ?? [];
+  const wanLabel = wanLines.length > 0 ? wanLines.map((w) => `WAN${w.id}`).join('+') : 'Multi-WAN';
   const sourceLabel = data?.source === 'wan'
-    ? 'WAN1+WAN2 (إنترنت حقيقي)'
+    ? `${wanLabel} (إنترنت حقيقي)`
     : data?.source === 'router-direct'
     ? 'Router live'
     : data?.source === 'devices'
     ? 'Devices'
     : 'Router best';
-  const wanLines = data?.direct?.wan_lines ?? [];
   const lanLocalBps = Math.max(data?.direct?.lan_local_down_bps ?? 0, data?.direct?.lan_local_up_bps ?? 0);
   const isFresh = latestAgeSec !== null && latestAgeSec <= 25;
   const isStale = data?.speeds.length === 0 && lastGood.current.length === 0;

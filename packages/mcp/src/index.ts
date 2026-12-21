@@ -718,7 +718,7 @@ Args:
   - device (string): Device MAC address (preferred) or exact device label.
   - download_limit_kbs (number, optional): Download cap in KB/s (0 = unlimited, e.g. 640 for HD, 256 for SD).
   - upload_limit_kbs (number, optional): Upload cap in KB/s (0 = unlimited, e.g. 256 for HD, 64 for SD).
-  - wan_port ('WAN1' | 'WAN2' | 'auto', optional): Route device traffic via WAN1, WAN2, or automatic load balancing.
+  - wan_port ('WAN1' | 'WAN2' | 'WAN3' | 'WAN4' | 'auto', optional): Route device traffic via an active WAN port or automatic load balancing.
   - dhcp_reserved (boolean, optional): Reserve the device's current LAN IPv4 address in router DHCP.`,
       inputSchema: z.strictObject({
         device: z.string().min(2).max(120).describe('Target device MAC address or exact device label'),
@@ -736,7 +736,10 @@ Args:
           .max(38400)
           .optional()
           .describe('Upload speed cap in KB/s (0 = unlimited, max 38400)'),
-        wan_port: z.enum(['WAN1', 'WAN2', 'auto']).optional().describe("Bind device to 'WAN1', 'WAN2', or 'auto'"),
+        wan_port: z
+          .enum(['WAN1', 'WAN2', 'WAN3', 'WAN4', 'auto'])
+          .optional()
+          .describe("Bind device to 'WAN1', 'WAN2', 'WAN3', 'WAN4', or 'auto'"),
         dhcp_reserved: z.boolean().optional().describe('Set true to reserve current LAN IPv4 in DHCP, or false to unreserve'),
       }),
       annotations: {

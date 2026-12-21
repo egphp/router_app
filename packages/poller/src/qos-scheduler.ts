@@ -13,7 +13,7 @@ export interface QosScheduleRow {
   target_selector_json: string;
   download_limit_kbs: number;
   upload_limit_kbs: number;
-  wan_port: number | null;
+  wan_port: number | string | null;
   enabled: number;
   last_applied_state: string | null;
   created_at: number;
@@ -193,11 +193,12 @@ export class QosScheduleRunner {
           downloadLimitKBs: row.download_limit_kbs,
           uploadLimitKBs: row.upload_limit_kbs,
         });
-        if ((row.wan_port === 1 || row.wan_port === 2) && dev.ip && isValidLanIpv4(dev.ip)) {
+        const normalizedScheduleWan = normalizeScheduleWanPort(row.wan_port);
+        if (normalizedScheduleWan && dev.ip && isValidLanIpv4(dev.ip)) {
           await this.router.setDeviceWanBinding({
             ip: dev.ip,
             labelHint: dev.label,
-            wanPort: `WAN${row.wan_port}`,
+            wanPort: normalizedScheduleWan,
           });
         }
         snapshots.push({
@@ -233,6 +234,19 @@ export class QosScheduleRunner {
       }
     }
   }
+}
+
+function normalizeScheduleWanPort(raw: number | string | null | undefined): string | null {
+  if (typeof raw === 'number' && Number.isInteger(raw) && raw >= 1 && raw <= 8) {
+    return `WAN${raw}`;
+  }
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim().toUpperCase();
+    if (/^WAN[1-8]$/.test(trimmed)) return trimmed;
+    const n = Number(trimmed);
+    if (Number.isInteger(n) && n >= 1 && n <= 8) return `WAN${n}`;
+  }
+  return null;
 }
 
 function parseStoredState(raw: string | null): StoredScheduleState | null {
