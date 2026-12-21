@@ -285,8 +285,8 @@ export function resolveRelyingParty(req: Request | NextRequest): RelyingPartyCon
 
   const origin = `${proto}://${normalizedHostWithPort}`;
   if (isSharedPasskeyInstance(req)) {
-    // Shared owner passkey mode: WebAuthn rpId is the constant `tv-eg.com`.
-    const onSharedHost = hostName === SHARED_RP_ID;
+    // Shared owner passkey mode: WebAuthn rpId is the constant `tv-eg.com` (authorized on m.egphp.com:2055 via ROR).
+    const onSharedHost = hostName === 'm.egphp.com' || hostName === SHARED_RP_ID;
     return {
       rpID: SHARED_RP_ID,
       origin,

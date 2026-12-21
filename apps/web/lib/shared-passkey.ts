@@ -105,7 +105,7 @@ export function isSharedPasskeyInstance(req?: { headers: Headers; url?: string }
 
     const xfh = req.headers.get('x-forwarded-host')?.split(',')[0]?.trim().toLowerCase() ?? '';
     const host = req.headers.get('host')?.split(',')[0]?.trim().toLowerCase() ?? '';
-    if (xfh === 'tv-eg.com:2055' || host === 'tv-eg.com:2055') return true;
+    if (xfh === 'm.egphp.com:2055' || host === 'm.egphp.com:2055') return true;
 
     if (typeof req.url === 'string') {
       const lowerUrl = req.url.toLowerCase();
@@ -195,10 +195,10 @@ export function readSharedPasskey(): SharedPasskey | null {
 
 /**
  * The one origin an assertion may be made on. A constant, never read from the client:
- * the Tenda panel is reached at https://tv-eg.com:2055 only. (Direct LAN / localhost
- * use never logs in with a passkey: the rpId `tv-eg.com` cannot be used from another host.)
+ * the Tenda panel is reached at https://m.egphp.com:2055 only (authorized via WebAuthn
+ * Related Origin Requests on https://tv-eg.com/.well-known/webauthn).
  */
-export const EXPECTED_ORIGIN = 'https://tv-eg.com:2055';
+export const EXPECTED_ORIGIN = 'https://m.egphp.com:2055';
 
 /** The raw `origin` string the browser put in clientDataJSON, or '' (used only to log a mismatch). */
 export function clientDataOrigin(clientDataJSON: unknown): string {
