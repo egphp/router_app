@@ -167,7 +167,7 @@ function makeSignedHeaders(opts: {
 
 describe('OwnerDeviceAuth v2 shared vectors', () => {
   it('matches every canonical string, hash, dev_id, and signature in OwnerDeviceAuth/Tests/vectors.json', () => {
-    const vectorsPath = '/Users/michaeltawfik/dev/native/ios-shared/OwnerDeviceAuth/Tests/vectors.json';
+    const vectorsPath = new URL('../../../../native/ios-shared/OwnerDeviceAuth/Tests/vectors.json', import.meta.url);
     const raw = JSON.parse(fs.readFileSync(vectorsPath, 'utf8')) as {
       key: { public_key_spki_der_b64: string; dev_id: string };
       cases: Array<{
