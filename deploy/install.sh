@@ -26,7 +26,7 @@ substitute() {
   local dst="$2"
   sed \
     -e "s#/usr/local/bin/node#$NODE_BIN#g" \
-    -e "s#/Users/michaeltawfik/Documents/tenda_traffic#$REPO#g" \
+    -e "s#/Users/michaeltawfik/services/tenda_traffic#$REPO#g" \
     -e "s#/Users/michaeltawfik/Library/Logs/tenda-monitor#$LOG_DIR#g" \
     "$src" > "$dst"
 }
