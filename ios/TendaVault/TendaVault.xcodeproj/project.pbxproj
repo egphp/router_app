@@ -34,7 +34,7 @@
 		1031EDF2891F9E95B2FAF1C5 /* AnalyticsTabView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AnalyticsTabView.swift; sourceTree = "<group>"; };
 		17AF3342F3642CACA7C3D554 /* TendaTheme.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TendaTheme.swift; sourceTree = "<group>"; };
 		1EE5880146B65DC8840F23C7 /* SettingsTabView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsTabView.swift; sourceTree = "<group>"; };
-		2DB0D188E6A882442E6F7D7B /* OwnerDeviceAuth */ = {isa = PBXFileReference; lastKnownFileType = folder; name = OwnerDeviceAuth; path = "../../../native/ios-shared/OwnerDeviceAuth"; sourceTree = SOURCE_ROOT; };
+		2DB0D188E6A882442E6F7D7B /* OwnerDeviceAuth */ = {isa = PBXFileReference; lastKnownFileType = folder; name = OwnerDeviceAuth; path = "../../../ios-shared/OwnerDeviceAuth"; sourceTree = SOURCE_ROOT; };
 		3013F4A657E0582B9738B50C /* TendaDemoFixtures.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TendaDemoFixtures.swift; sourceTree = "<group>"; };
 		3E1BDE4196E1E25611F42CA8 /* tenda_outage.caf */ = {isa = PBXFileReference; path = tenda_outage.caf; sourceTree = "<group>"; };
 		4FB283E3DF069ED54A32658A /* tenda_attack.caf */ = {isa = PBXFileReference; path = tenda_attack.caf; sourceTree = "<group>"; };
@@ -171,7 +171,7 @@
 			mainGroup = 3ED3937FAE63758C1EE52340;
 			minimizedProjectReferenceProxies = 1;
 			packageReferences = (
-				D810587E836773CC3B7DAA75 /* XCLocalSwiftPackageReference "../../../native/ios-shared/OwnerDeviceAuth" */,
+				D810587E836773CC3B7DAA75 /* XCLocalSwiftPackageReference "../../../ios-shared/OwnerDeviceAuth" */,
 			);
 			preferredProjectObjectVersion = 77;
 			productRefGroup = D844916B1C4F1082C3527515 /* Products */;
@@ -422,9 +422,9 @@
 /* End XCConfigurationList section */
 
 /* Begin XCLocalSwiftPackageReference section */
-		D810587E836773CC3B7DAA75 /* XCLocalSwiftPackageReference "../../../native/ios-shared/OwnerDeviceAuth" */ = {
+		D810587E836773CC3B7DAA75 /* XCLocalSwiftPackageReference "../../../ios-shared/OwnerDeviceAuth" */ = {
 			isa = XCLocalSwiftPackageReference;
-			relativePath = "../../../native/ios-shared/OwnerDeviceAuth";
+			relativePath = "../../../ios-shared/OwnerDeviceAuth";
 		};
 /* End XCLocalSwiftPackageReference section */
 

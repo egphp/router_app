@@ -18,7 +18,7 @@ settings:
     GENERATE_INFOPLIST_FILE: NO
 packages:
   OwnerDeviceAuth:
-    path: ../../../native/ios-shared/OwnerDeviceAuth
+    path: ../../../ios-shared/OwnerDeviceAuth
 targets:
   TendaVault:
     type: application
