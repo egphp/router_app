@@ -102,12 +102,29 @@ interface QuotaDrainInfo {
   excluded_devices: Array<{ mac: string; label: string; ip: string | null }>;
 }
 
+interface TempBoostInfo {
+  id: string;
+  mac: string;
+  ip: string;
+  label: string;
+  startedAt: number;
+  expiresAt: number;
+  boostDownKbs: number;
+  boostUpKbs: number;
+  boostDualWan: boolean;
+  revertDownKbs: number;
+  revertUpKbs: number;
+  revertWanPort: string;
+  status: string;
+}
+
 interface WanIspOverviewResponse {
   ok: boolean;
   dsl_by_wan: Record<string, WanDslInfo>;
   quota_by_wan: Record<string, WanQuotaInfo>;
   all_quota_lines: WanQuotaInfo[];
   quota_drain?: QuotaDrainInfo;
+  temp_boosts?: TempBoostInfo[];
 }
 
 interface NetworkControlSummaryResponse {
@@ -1089,6 +1106,37 @@ export function WanQosOverview() {
                     </span>
                   ))}
                   .
+                </div>
+              )}
+
+              {Array.isArray(ispData.temp_boosts) && ispData.temp_boosts.length > 0 && (
+                <div
+                  className="rounded-lg px-2.5 py-1.5 text-[11px] leading-relaxed space-y-1"
+                  style={{ background: 'rgba(116,185,255,0.12)', color: 'var(--ice)' }}
+                >
+                  <div className="font-semibold">فتح سرعة ودمج مؤقت نشط:</div>
+                  {ispData.temp_boosts.map((b) => {
+                    const remHrs = Math.max(0, Math.round((b.expiresAt - Date.now()) / 3600_000));
+                    const endStr = new Date(b.expiresAt).toLocaleString('ar-EG', {
+                      day: 'numeric',
+                      month: 'short',
+                      hour: '2-digit',
+                      minute: '2-digit',
+                    });
+                    return (
+                      <div key={b.id} className="flex items-center justify-between gap-2 flex-wrap">
+                        <span>
+                          <bdi dir="ltr" className="font-mono font-semibold">{b.label}</bdi>{' '}
+                          (<bdi dir="ltr" className="font-mono">{b.ip}</bdi>)
+                          {b.boostDualWan ? ' · الخطين + سرعة مفتوحة' : ' · سرعة مفتوحة'}
+                        </span>
+                        <span className="text-[10px] opacity-90">
+                          يرجع <bdi dir="ltr" className="font-mono">{b.revertDownKbs}/{b.revertUpKbs}</bdi> +{' '}
+                          <bdi dir="ltr" className="font-mono">{b.revertWanPort}</bdi> بعد {remHrs}س ({endStr})
+                        </span>
+                      </div>
+                    );
+                  })}
                 </div>
               )}
 

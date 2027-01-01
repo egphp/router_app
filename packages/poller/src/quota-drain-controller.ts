@@ -1,6 +1,7 @@
 import net from 'node:net';
 import type Database from 'better-sqlite3';
 import type { RouterClient } from './router-client.js';
+import { getActiveTempBoostDualWanIps } from './temp-boost-controller.js';
 import { log } from './logger.js';
 
 export const KV_DRAIN_CONFIG = 'wan.quota_drain.config';
@@ -114,18 +115,26 @@ export function computeDrainIpRanges(
   excludedIps: Iterable<string>,
   startOctet = 2,
   endOctet = 240,
+  boundarySkipIps?: Iterable<string>,
 ): IpRangeSlice[] {
-  const skip = new Set<number>();
-  for (const raw of excludedIps) {
-    const ip = String(raw ?? '').trim();
-    if (!net.isIPv4(ip)) continue;
-    const parts = ip.split('.');
-    if (parts.slice(0, 3).join('.') !== subnetPrefix) continue;
-    const last = Number(parts[3]);
-    if (Number.isInteger(last) && last >= startOctet && last <= endOctet) {
-      skip.add(last);
+  const toOctetSet = (ips?: Iterable<string>): Set<number> => {
+    const out = new Set<number>();
+    if (!ips) return out;
+    for (const raw of ips) {
+      const ip = String(raw ?? '').trim();
+      if (!net.isIPv4(ip)) continue;
+      const parts = ip.split('.');
+      if (parts.slice(0, 3).join('.') !== subnetPrefix) continue;
+      const last = Number(parts[3]);
+      if (Number.isInteger(last) && last >= startOctet && last <= endOctet) {
+        out.add(last);
+      }
     }
-  }
+    return out;
+  };
+
+  const skip = toOctetSet(excludedIps);
+  const trimBounds = toOctetSet(boundarySkipIps);
 
   const slices: IpRangeSlice[] = [];
   let cursor = startOctet;
@@ -133,9 +142,15 @@ export function computeDrainIpRanges(
   while (cursor <= endOctet) {
     while (cursor <= endOctet && skip.has(cursor)) cursor++;
     if (cursor > endOctet) break;
-    const sliceStart = cursor;
+    let sliceStart = cursor;
     while (cursor <= endOctet && !skip.has(cursor)) cursor++;
-    const sliceEnd = cursor - 1;
+    let sliceEnd = cursor - 1;
+    // Tenda W30E firmware rejects `setIPGroupList` (code -1) when a range's start or end IP
+    // matches an existing single-IP group (e.g. `wafaa` 192.168.0.82). Trim only endpoints
+    // that are already covered by their own explicit WAN rule so we never collide or add slices.
+    while (sliceStart <= sliceEnd && trimBounds.has(sliceStart)) sliceStart++;
+    while (sliceEnd >= sliceStart && trimBounds.has(sliceEnd)) sliceEnd--;
+    if (sliceStart > sliceEnd) continue;
     slices.push({
       name: `${QUOTA_DRAIN_GROUP_PREFIX}${idx}`,
       startIp: `${subnetPrefix}.${sliceStart}`,
@@ -326,7 +341,7 @@ function saveQuotaDrainState(db: Database.Database, state: QuotaDrainState): voi
   `).run(KV_DRAIN_STATE, JSON.stringify(state));
 }
 
-export function resolveExcludedOwnerIps(db: Database.Database, cfg: QuotaDrainConfig): string[] {
+export function resolveExcludedOwnerIps(db: Database.Database, cfg: QuotaDrainConfig, now = Date.now()): string[] {
   const ips = new Set<string>(cfg.excludedIps);
   for (const mac of cfg.excludedMacs) {
     const res = db
@@ -342,6 +357,11 @@ export function resolveExcludedOwnerIps(db: Database.Database, cfg: QuotaDrainCo
     if (sample?.ip && net.isIPv4(sample.ip)) {
       ips.add(sample.ip);
     }
+  }
+  // Include any device currently granted a timed Dual-WAN boost (`now < expiresAt`).
+  // Once the boost expires, its IP automatically drops out of this set and returns to normal routing.
+  for (const boostedIp of getActiveTempBoostDualWanIps(db, now)) {
+    if (net.isIPv4(boostedIp)) ips.add(boostedIp);
   }
   return [...ips].sort((a, b) => Number(a.split('.')[3]) - Number(b.split('.')[3]));
 }
@@ -435,8 +455,9 @@ export async function reconcileQuotaDrain(
 
   if (decision.action === 'activate' || decision.action === 'keep') {
     const target = decision.target;
-    const excludedIps = resolveExcludedOwnerIps(db, cfg);
-    const desiredRanges = computeDrainIpRanges(subnetPrefix, excludedIps, 2, 240);
+    const excludedIps = resolveExcludedOwnerIps(db, cfg, now);
+    const pinnedSingleIps = await router.getExistingUserSingleIpGroupIps().catch(() => [] as string[]);
+    const desiredRanges = computeDrainIpRanges(subnetPrefix, excludedIps, 2, 240, pinnedSingleIps);
 
     // Verify ACTUAL live router rules (self-heals automatically if router rebooted or a rule was dropped!)
     const liveMatches =

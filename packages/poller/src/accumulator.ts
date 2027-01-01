@@ -357,6 +357,13 @@ export class Accumulator {
         }
 
         const existingDev = this.fetchDevice.get(mac) as { mac: string; category: string | null } | undefined;
+        const isOnline = dev.hostOnlineStatus === 1;
+        // Never resurrect a deleted or never-seen device that Tenda W30E only retains in its
+        // stale offline QoS cache (`hostOnlineStatus === 0`). If it ever actually reconnects
+        // (`hostOnlineStatus === 1`), it will be discovered normally.
+        if (!existingDev && !isOnline) {
+          continue;
+        }
         const isNew = !existingDev;
         if (isNew) newDevices.push(mac);
 
@@ -379,7 +386,6 @@ export class Accumulator {
           now,
         });
 
-        const isOnline = dev.hostOnlineStatus === 1;
         const prev = this.lastSample.get(mac, now) as PrevSample | undefined;
         const cleanIp = sanitizeRouterHostIp(dev.hostIP, prev?.ip);
 

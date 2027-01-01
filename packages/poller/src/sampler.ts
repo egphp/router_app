@@ -34,6 +34,7 @@ import {
 import { pollAllUpstreamDslModems } from './huawei-dsl-client.js';
 import { MyWeQuotaService } from './mywe-quota-client.js';
 import { reconcileQuotaDrain } from './quota-drain-controller.js';
+import { reconcileTempBoosts } from './temp-boost-controller.js';
 
 export interface RouterTelemetry {
   ts: number;
@@ -128,37 +129,39 @@ export class Sampler {
     // MACs (random or otherwise).
     this.refreshReservations().catch((e) => log.warn('initial reservations refresh failed', String(e)));
     this.refreshTrafficControls()
+      .then(() => this.reconcileBoostsAndDrain())
       .then(() => this.refreshWanPublicIpsAndSsh())
       .catch((e) => log.warn('initial traffic-controls/public-ip refresh failed', String(e)));
     this.reservationTimer = setInterval(() => {
       this.refreshReservations().catch((e) => log.warn('reservations refresh failed', String(e)));
       this.refreshTrafficControls()
+        .then(() => this.reconcileBoostsAndDrain())
         .then(() => this.refreshWanPublicIpsAndSsh())
         .catch((e) => log.warn('traffic-controls/public-ip refresh failed', String(e)));
     }, MIN);
     // Poll upstream Huawei HG633 VDSL modems on startup (after WAN gateways load) and every 2 minutes,
-    // then immediately reconcile automatic surplus-quota drain routing.
+    // then immediately reconcile temporary boosts + automatic surplus-quota drain routing.
     setTimeout(() => {
       this.refreshUpstreamDsl()
-        .then(() => reconcileQuotaDrain(this.db, this.router))
+        .then(() => this.reconcileBoostsAndDrain({ forceDrainReconcile: true }))
         .catch((e) => log.warn('initial upstream DSL / quota-drain check failed', String(e)));
     }, 4000);
     this.dslTimer = setInterval(() => {
       this.refreshUpstreamDsl()
-        .then(() => reconcileQuotaDrain(this.db, this.router))
+        .then(() => this.reconcileBoostsAndDrain({ forceDrainReconcile: true }))
         .catch((e) => log.warn('upstream DSL / quota-drain check failed', String(e)));
     }, 2 * MIN);
     // Keep persisted My WE session alive and auto-sync quota every 20 minutes (zero daily re-login)
     setTimeout(() => {
       this.myWeService
         .backgroundSync(this.db)
-        .then(() => reconcileQuotaDrain(this.db, this.router))
+        .then(() => this.reconcileBoostsAndDrain({ forceDrainReconcile: true }))
         .catch((e) => log.warn('initial My WE background sync failed', String(e)));
     }, 12_000);
     this.myWeTimer = setInterval(() => {
       this.myWeService
         .backgroundSync(this.db)
-        .then(() => reconcileQuotaDrain(this.db, this.router))
+        .then(() => this.reconcileBoostsAndDrain({ forceDrainReconcile: true }))
         .catch((e) => log.warn('My WE background sync failed', String(e)));
     }, 20 * MIN);
   }
@@ -186,6 +189,16 @@ export class Sampler {
 
   async refreshUpstreamDsl() {
     return pollAllUpstreamDslModems(this.db);
+  }
+
+  async reconcileBoostsAndDrain(opts?: { forceDrainReconcile?: boolean }): Promise<void> {
+    const boostOut = await reconcileTempBoosts(this.db, this.router);
+    if (opts?.forceDrainReconcile || boostOut.wanChanged) {
+      await reconcileQuotaDrain(this.db, this.router);
+    }
+    if (boostOut.appliedCount > 0 || boostOut.revertedCount > 0 || boostOut.wanChanged) {
+      await this.refreshTrafficControls().catch(() => {});
+    }
   }
 
   async refreshTrafficControls(): Promise<RouterTrafficControlState> {

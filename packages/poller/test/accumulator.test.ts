@@ -311,6 +311,31 @@ test('deleted MAC is treated as new again on the next sample', () => {
   assert.equal(alerts.length, 1);
 });
 
+test('deleted MAC still reported offline by router cache is NOT resurrected until it comes back online', () => {
+  const db = makeDb();
+  const acc = new Accumulator(db);
+  const mac = 'AA:BB:CC:00:00:97';
+
+  acc.process(1_000_000, [device(mac, { sumKb: 500, name: 'OldPhone', online: 1 })], false);
+  db.exec(`
+    DELETE FROM alerts WHERE mac = '${mac}';
+    DELETE FROM samples_raw WHERE mac = '${mac}';
+    DELETE FROM traffic_5min WHERE mac = '${mac}';
+    DELETE FROM device_sessions WHERE mac = '${mac}';
+    DELETE FROM devices WHERE mac = '${mac}';
+  `);
+
+  // Router still holds the deleted device in its offline QoS list (hostOnlineStatus = 0)
+  const ghost = acc.process(1_010_000, [device(mac, { sumKb: 500, name: 'OldPhone', online: 0 })], false);
+  assert.deepEqual(ghost.newDevices, []);
+  assert.equal((db.prepare(`SELECT COUNT(*) AS c FROM devices WHERE mac = ?`).get(mac) as any).c, 0);
+  assert.equal((db.prepare(`SELECT COUNT(*) AS c FROM alerts WHERE mac = ?`).get(mac) as any).c, 0);
+
+  // If the same MAC genuinely reconnects later (online = 1), it is tracked cleanly again
+  const reconnected = acc.process(1_020_000, [device(mac, { sumKb: 10, name: 'OldPhone', online: 1 })], false);
+  assert.deepEqual(reconnected.newDevices, [mac]);
+});
+
 test('offline device contributes 0 upload (no integration when offline)', () => {
   const db = makeDb();
   const acc = new Accumulator(db);

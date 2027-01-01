@@ -30,6 +30,11 @@ import {
   reconcileQuotaDrain,
   setQuotaDrainConfig,
 } from './quota-drain-controller.js';
+import {
+  getTempBoosts,
+  reconcileTempBoosts,
+  upsertTempBoost,
+} from './temp-boost-controller.js';
 
 const MAX_BODY_BYTES = 16 * 1024;
 
@@ -263,6 +268,98 @@ export function startControlServer(
           await sampler.refreshTrafficControls().catch(() => {});
         }
         res.end(JSON.stringify({ ok: true, config: getQuotaDrainConfig(db), state: getQuotaDrainState(db), decision: out.decision }));
+        return;
+      }
+      if (req.url === '/temp-boosts' && req.method === 'GET') {
+        if (!db) {
+          res.statusCode = 503;
+          res.end(JSON.stringify({ ok: false, error: 'Database handle unavailable' }));
+          return;
+        }
+        res.end(JSON.stringify({ ok: true, boosts: getTempBoosts(db) }));
+        return;
+      }
+      if (req.url === '/temp-boosts' && req.method === 'POST') {
+        if (!db) {
+          res.statusCode = 503;
+          res.end(JSON.stringify({ ok: false, error: 'Database handle unavailable' }));
+          return;
+        }
+        const body = await readJson(req);
+        const items = Array.isArray(body.devices) ? body.devices : [body];
+        const created = [];
+        for (const item of items) {
+          if (!item || typeof item !== 'object') continue;
+          const rec = item as Record<string, unknown>;
+          if (typeof rec.mac !== 'string' || !rec.mac.trim()) {
+            res.statusCode = 400;
+            res.end(JSON.stringify({ ok: false, error: 'mac is required for temp boost' }));
+            return;
+          }
+          created.push(
+            upsertTempBoost(db, {
+              mac: rec.mac,
+              ip: typeof rec.ip === 'string' ? rec.ip : null,
+              label: typeof rec.label === 'string' ? rec.label : null,
+              durationHours: rec.durationHours !== undefined ? Number(rec.durationHours) : undefined,
+              expiresAt: rec.expiresAt !== undefined ? Number(rec.expiresAt) : undefined,
+              boostDownKbs: rec.boostDownKbs !== undefined ? Number(rec.boostDownKbs) : 0,
+              boostUpKbs: rec.boostUpKbs !== undefined ? Number(rec.boostUpKbs) : 0,
+              boostDualWan: rec.boostDualWan !== false,
+              revertDownKbs: rec.revertDownKbs !== undefined ? Number(rec.revertDownKbs) : 1000,
+              revertUpKbs: rec.revertUpKbs !== undefined ? Number(rec.revertUpKbs) : 96,
+              revertWanPort: typeof rec.revertWanPort === 'string' ? rec.revertWanPort : 'WAN2',
+              revertWanGroupName: typeof rec.revertWanGroupName === 'string' ? rec.revertWanGroupName : null,
+            }),
+          );
+        }
+        const reconciled = await reconcileTempBoosts(db, router);
+        const drain = await reconcileQuotaDrain(db, router);
+        if (sampler) {
+          await sampler.refreshTrafficControls().catch(() => {});
+        }
+        res.end(JSON.stringify({
+          ok: true,
+          created,
+          reconciled: { appliedCount: reconciled.appliedCount, revertedCount: reconciled.revertedCount },
+          boosts: getTempBoosts(db),
+          quotaDrainState: drain.state,
+        }));
+        return;
+      }
+      if (req.url === '/temp-boosts/reconcile' && req.method === 'POST') {
+        if (!db) {
+          res.statusCode = 503;
+          res.end(JSON.stringify({ ok: false, error: 'Database handle unavailable' }));
+          return;
+        }
+        const reconciled = await reconcileTempBoosts(db, router);
+        const drain = await reconcileQuotaDrain(db, router);
+        if (sampler) {
+          await sampler.refreshTrafficControls().catch(() => {});
+        }
+        res.end(JSON.stringify({ ok: true, reconciled, quotaDrainState: drain.state }));
+        return;
+      }
+      if (req.url === '/temp-boosts/cancel' && req.method === 'POST') {
+        if (!db) {
+          res.statusCode = 503;
+          res.end(JSON.stringify({ ok: false, error: 'Database handle unavailable' }));
+          return;
+        }
+        const body = await readJson(req);
+        const mac = typeof body.mac === 'string' ? body.mac.trim() : '';
+        if (!mac) {
+          res.statusCode = 400;
+          res.end(JSON.stringify({ ok: false, error: 'mac is required' }));
+          return;
+        }
+        const reconciled = await reconcileTempBoosts(db, router, Date.now(), { forceCancelMac: mac });
+        const drain = await reconcileQuotaDrain(db, router);
+        if (sampler) {
+          await sampler.refreshTrafficControls().catch(() => {});
+        }
+        res.end(JSON.stringify({ ok: true, reconciled, boosts: getTempBoosts(db), quotaDrainState: drain.state }));
         return;
       }
       if (req.url === '/ssh-access' && req.method === 'POST') {

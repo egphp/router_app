@@ -869,6 +869,8 @@ export function deleteDevice(mac: string): DeleteDeviceResult {
     ['device_sessions', 'mac'],
     ['device_quotas', 'mac'],
     ['device_enrichment', 'mac'],
+    ['ai_device_profiles', 'mac'],
+    ['dhcp_reservations', 'mac'],
     ['router_qos_limits', 'mac'],
     ['device_auto_qos', 'mac'],
     ['alerts', 'mac'],
@@ -1834,11 +1836,28 @@ export interface QuotaDrainOverview {
   excluded_devices: Array<{ mac: string; label: string; ip: string | null }>;
 }
 
+export interface ActiveTempBoostSummary {
+  id: string;
+  mac: string;
+  ip: string;
+  label: string;
+  startedAt: number;
+  expiresAt: number;
+  boostDownKbs: number;
+  boostUpKbs: number;
+  boostDualWan: boolean;
+  revertDownKbs: number;
+  revertUpKbs: number;
+  revertWanPort: string;
+  status: string;
+}
+
 export interface WanIspOverview {
   dsl_by_wan: Record<number, WanDslRow>;
   quota_by_wan: Record<number, WanIspQuotaRow>;
   all_quota_lines: WanIspQuotaRow[];
   quota_drain: QuotaDrainOverview;
+  temp_boosts: ActiveTempBoostSummary[];
 }
 
 export function getWanIspOverview(): WanIspOverview {
@@ -1983,8 +2002,30 @@ export function getWanIspOverview(): WanIspOverview {
       } catch {}
     }
   }
-  const excludedDevices = drainCfg.excludedMacs.map((mac) => {
-    const macUp = String(mac).toUpperCase();
+  const nowTs = Date.now();
+  const activeTempBoosts: ActiveTempBoostSummary[] = [];
+  if (hasTable(conn, 'kv')) {
+    const boostRow = conn.prepare(`SELECT value FROM kv WHERE key = 'device.temp_boosts'`).get() as { value: string } | undefined;
+    if (boostRow?.value) {
+      try {
+        const parsed = JSON.parse(boostRow.value);
+        if (Array.isArray(parsed)) {
+          for (const b of parsed) {
+            if (b && b.status === 'active' && typeof b.expiresAt === 'number' && b.expiresAt > nowTs) {
+              activeTempBoosts.push(b as ActiveTempBoostSummary);
+            }
+          }
+        }
+      } catch {}
+    }
+  }
+
+  const excludedMacSet = new Set<string>(drainCfg.excludedMacs.map((m) => String(m).toUpperCase()));
+  for (const b of activeTempBoosts) {
+    if (b.boostDualWan && b.mac) excludedMacSet.add(String(b.mac).toUpperCase());
+  }
+
+  const excludedDevices = [...excludedMacSet].map((macUp) => {
     const dev = conn
       .prepare(`
         SELECT COALESCE(d.custom_label, d.router_remark, d.hostname, d.mac) AS label,
@@ -2010,5 +2051,6 @@ export function getWanIspOverview(): WanIspOverview {
       state: drainState,
       excluded_devices: excludedDevices,
     },
+    temp_boosts: activeTempBoosts,
   };
 }

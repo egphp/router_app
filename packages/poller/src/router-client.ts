@@ -750,10 +750,11 @@ export class RouterClient {
       const wanRules = Array.isArray(current.getWanRouteRules) ? current.getWanRouteRules : [];
       const ipInt = ipv4ToInt(ip)!;
 
-      // Check for single-IP group vs intersecting range group.
+      // Check for single-IP group vs intersecting range group (ignoring temporary `quota_drain_*` ranges).
       const singleIpGroup = ipGroups.find((g) => g.IPGroupStartIP === ip && g.IPGroupEndIP === ip && !g.IPGroupDefaultTag);
       const intersectingRangeGroup = ipGroups.find((g) => {
         if (g.IPGroupDefaultTag || g.IPGroupName === ':full:' || g.IPGroupName === ':all:wifi:guest:') return false;
+        if (String(g.IPGroupName ?? '').trim().toLowerCase().startsWith('quota_drain_')) return false;
         if (g.IPGroupStartIP === ip && g.IPGroupEndIP === ip) return false;
         const s = ipv4ToInt(g.IPGroupStartIP);
         const e = ipv4ToInt(g.IPGroupEndIP);
@@ -951,6 +952,27 @@ export class RouterClient {
       log.info('router: added single-WAN binding', { ip, group: desiredGroupName, wanPort: targetWan });
       return { ok: true, applied: { ip, wanPort: targetWan, ipGroupName: desiredGroupName } };
     });
+  }
+
+  /** Return IPv4 addresses of non-drain, non-SSH single-IP groups currently defined on the router. */
+  async getExistingUserSingleIpGroupIps(): Promise<string[]> {
+    const current = await this.call<{ getIPGroupList?: RawRouterIpGroup[] }>(
+      ['getIPGroupList'],
+      { getIPGroupList: '' },
+    );
+    const groups = Array.isArray(current.getIPGroupList) ? current.getIPGroupList : [];
+    const ips = new Set<string>();
+    for (const g of groups) {
+      if (!g || g.IPGroupDefaultTag) continue;
+      const name = String(g.IPGroupName ?? '').trim().toLowerCase();
+      if (!name || name.startsWith('quota_drain_') || name.startsWith('ssh_wan')) continue;
+      const startIp = String(g.IPGroupStartIP ?? '').trim();
+      const endIp = String(g.IPGroupEndIP ?? '').trim();
+      if (startIp && startIp === endIp && isValidLanIpv4(startIp)) {
+        ips.add(startIp);
+      }
+    }
+    return [...ips];
   }
 
   /** Verify the live router currently has all desired `quota_drain_*` IP groups & enabled rules on targetWanName. */
