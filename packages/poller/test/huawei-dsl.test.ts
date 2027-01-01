@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { evaluateVdslUpgrade70M } from '../src/huawei-dsl-client.js';
+import { extractFreeUnitQuota, parseBalanceEgp, parseOfferMetadata } from '../src/mywe-quota-client.js';
 import { toFbbId } from '../src/wan-isp-config.js';
 
 test('evaluateVdslUpgrade70M rejects lines below 55 Mbps or high attenuation', () => {
@@ -48,4 +49,79 @@ test('evaluateVdslUpgrade70M distinguishes marginal vs supported lines', () => {
 test('toFbbId converts Cairo landline to WE FBB identifier', () => {
   assert.equal(toFbbId('0222340462'), 'FBB222340462');
   assert.equal(toFbbId('0222340470'), 'FBB222340470');
+});
+
+test('extractFreeUnitQuota parses WE freeUnitBeanDetailList and filters dead zero buckets', () => {
+  const fu = extractFreeUnitQuota({
+    body: [
+      {
+        tabName: 'Home Internet',
+        measureUnit: '1109',
+        freeUnitBeanDetailList: [
+          {
+            initialAmount: 1500.0,
+            currentAmount: 214.06,
+            measureUnit: '1109',
+            effectiveTime: 1796567352000,
+            expireTime: 1799100000000,
+            originType: 'Main Quota',
+            remainingDaysForRenewal: 3,
+          },
+          {
+            initialAmount: 52.0,
+            currentAmount: 0.0,
+            measureUnit: '1109',
+            effectiveTime: 1690560946000,
+            expireTime: 2114373600000,
+            originType: 'Main Quota',
+            remainingDaysForRenewal: 3652,
+          },
+          {
+            initialAmount: 200.0,
+            currentAmount: 200.0,
+            measureUnit: '1109',
+            effectiveTime: 1796732558000,
+            expireTime: 1799272800000,
+            originType: 'Free Extra Quota',
+            remainingDaysForRenewal: 5,
+          },
+        ],
+      },
+    ],
+  });
+  assert.equal(fu.totalGb, 1700);
+  assert.equal(fu.remainingGb, 414.06);
+  assert.equal(fu.extraGb, 200);
+  assert.equal(fu.renewalTs, 1799100000000);
+  assert.equal(fu.remainingDays, 3);
+});
+
+test('parseBalanceEgp and parseOfferMetadata scale WE 1/10000 EGP units', () => {
+  assert.equal(
+    parseBalanceEgp({
+      body: { balanceInfo: [{ balanceType: 'C_MAIN_ACCOUNT', totalAmount: '853374' }] },
+    }),
+    85.34,
+  );
+  const meta = parseOfferMetadata({
+    body: {
+      offeringList: [
+        {
+          main: true,
+          mainOfferingId: '460476588',
+          offerEnName: 'Super speed 2- (1500GB)',
+          price: 16500000,
+          renewalDate: 1799100000000,
+          remainingDaysForRenewal: 4,
+          property: [
+            { id: 'C_O_DOWNLOAD_RATE_NORMAL', value: '30720' },
+            { id: 'C_O_Limited_QUOTA', value: '1500' },
+          ],
+        },
+      ],
+    },
+  });
+  assert.equal(meta.planSpeedMbps, 30);
+  assert.equal(meta.planQuotaGb, 1500);
+  assert.equal(meta.renewalCostEgp, 1650);
 });

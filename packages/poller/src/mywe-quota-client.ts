@@ -59,18 +59,70 @@ interface PendingCaptchaChallenge {
   expiresAt: number;
 }
 
-interface CachedWeSession {
-  cookieFile: string;
+interface PersistedWeSession {
+  loginId: string;
   csrfToken: string;
   utoken: string | null;
+  refreshToken: string | null;
   subscriberId: string;
   servNumber: string;
   ownerName: string | null;
-  expiresAt: number;
+  savedAt: number;
+  lastUsedAt: number;
 }
 
 const CHALLENGE_TTL_MS = 3 * 60 * 1000;
-const SESSION_TTL_MS = 10 * 60 * 1000;
+const CAPTCHA_BG_COOLDOWN_MS = 60 * 60 * 1000; // Don't spam GenerateCaptcha in background if WE requested human verification
+
+function defaultSessionJsonPath(): string {
+  return path.join(os.homedir(), '.config', 'egphp-owner', 'tenda-mywe-session.json');
+}
+
+function defaultCookieJarPath(): string {
+  return path.join(os.homedir(), '.config', 'egphp-owner', 'tenda-mywe-cookies.txt');
+}
+
+function loadPersistedSession(): PersistedWeSession | null {
+  try {
+    const raw = fs.readFileSync(defaultSessionJsonPath(), 'utf8');
+    const parsed = JSON.parse(raw) as Partial<PersistedWeSession>;
+    if (!parsed.csrfToken || !parsed.subscriberId || !fs.existsSync(defaultCookieJarPath())) {
+      return null;
+    }
+    return {
+      loginId: String(parsed.loginId ?? ''),
+      csrfToken: String(parsed.csrfToken),
+      utoken: parsed.utoken ? String(parsed.utoken) : null,
+      refreshToken: parsed.refreshToken ? String(parsed.refreshToken) : null,
+      subscriberId: String(parsed.subscriberId),
+      servNumber: String(parsed.servNumber ?? ''),
+      ownerName: parsed.ownerName ? String(parsed.ownerName) : null,
+      savedAt: Number(parsed.savedAt ?? Date.now()),
+      lastUsedAt: Number(parsed.lastUsedAt ?? Date.now()),
+    };
+  } catch {
+    return null;
+  }
+}
+
+function savePersistedSession(session: PersistedWeSession, sourceCookieFile?: string): void {
+  const dir = path.dirname(defaultSessionJsonPath());
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  if (sourceCookieFile && sourceCookieFile !== defaultCookieJarPath() && fs.existsSync(sourceCookieFile)) {
+    const cjTmp = `${defaultCookieJarPath()}.tmp.${process.pid}`;
+    fs.copyFileSync(sourceCookieFile, cjTmp);
+    fs.chmodSync(cjTmp, 0o600);
+    fs.renameSync(cjTmp, defaultCookieJarPath());
+  }
+  const tmpPath = `${defaultSessionJsonPath()}.tmp.${process.pid}`;
+  fs.writeFileSync(tmpPath, JSON.stringify(session, null, 2) + '\n', { encoding: 'utf8', mode: 0o600 });
+  fs.renameSync(tmpPath, defaultSessionJsonPath());
+}
+
+function clearPersistedSession(): void {
+  try { fs.unlinkSync(defaultSessionJsonPath()); } catch {}
+  try { fs.unlinkSync(defaultCookieJarPath()); } catch {}
+}
 
 function runCurlJson(
   url: string,
@@ -123,7 +175,6 @@ function seedCookies(cookieFile: string): Promise<void> {
 function normalizeLoginAcctId(raw: string): string {
   const digits = raw.replace(/\D/g, '');
   if (/^01\d{9}$/.test(digits)) {
-    // WE BES expects 10-digit mobile without leading 0
     return digits.slice(1);
   }
   if (/^0[2-9]\d{7,8}$/.test(digits)) {
@@ -146,7 +197,6 @@ function parseTimestampMs(raw: unknown): number | null {
     const s = raw.trim();
     if (/^\d{13}$/.test(s)) return Number(s);
     if (/^\d{10}$/.test(s)) return Number(s) * 1000;
-    // WE formats like "2027-01-15 00:00:00" or "20270115000000"
     if (/^\d{14}$/.test(s)) {
       const iso = `${s.slice(0, 4)}-${s.slice(4, 6)}-${s.slice(6, 8)}T${s.slice(8, 10)}:${s.slice(10, 12)}:${s.slice(12, 14)}+02:00`;
       const ms = Date.parse(iso);
@@ -169,99 +219,139 @@ function numVal(v: unknown): number | null {
 
 function toGb(amount: number, unitLabel: string): number {
   const u = unitLabel.toLowerCase();
-  if (u.includes('tb')) return amount * 1024;
-  if (u.includes('gb')) return amount;
-  if (u.includes('mb')) return amount / 1024;
-  if (u.includes('kb')) return amount / (1024 * 1024);
-  if (u.includes('byte') || u === 'b') return amount / (1024 * 1024 * 1024);
+  if (u.includes('tb') || u === '1110') return amount * 1024;
+  if (u.includes('gb') || u === '1109') return amount;
+  if (u.includes('mb') || u === '1108') return amount / 1024;
+  if (u.includes('kb') || u === '1107') return amount / (1024 * 1024);
+  if (u.includes('byte') || u === 'b' || u === '1106') return amount / (1024 * 1024 * 1024);
   return amount;
 }
 
-function extractFreeUnitQuota(unitsResp: Record<string, unknown>): {
+export function extractFreeUnitQuota(unitsResp: Record<string, unknown>): {
   totalGb: number | null;
   usedGb: number | null;
   remainingGb: number | null;
   extraGb: number | null;
   cycleStartTs: number | null;
   renewalTs: number | null;
+  remainingDays: number | null;
 } {
-  const body = (unitsResp.body as Record<string, unknown> | undefined) ?? {};
+  const rawBody = unitsResp.body;
   const groups: Record<string, unknown>[] = [];
-  for (const key of ['freeUnitInfoList', 'freeUnitInfos', 'freeUnitList', 'summarizedInfoList']) {
-    const arr = body[key];
-    if (Array.isArray(arr)) {
-      for (const item of arr) {
-        if (item && typeof item === 'object') groups.push(item as Record<string, unknown>);
-      }
-    }
-  }
-  // Fallback: direct array on body
-  if (groups.length === 0 && Array.isArray(body)) {
-    for (const item of body) {
+  if (Array.isArray(rawBody)) {
+    for (const item of rawBody) {
       if (item && typeof item === 'object') groups.push(item as Record<string, unknown>);
+    }
+  } else if (rawBody && typeof rawBody === 'object') {
+    const body = rawBody as Record<string, unknown>;
+    for (const key of ['freeUnitInfoList', 'freeUnitInfos', 'freeUnitList', 'summarizedInfoList']) {
+      const arr = body[key];
+      if (Array.isArray(arr)) {
+        for (const item of arr) {
+          if (item && typeof item === 'object') groups.push(item as Record<string, unknown>);
+        }
+      }
     }
   }
 
   let mainTotal = 0;
   let mainRemain = 0;
+  let extraTotal = 0;
   let extraRemain = 0;
   let cycleStartTs: number | null = null;
   let renewalTs: number | null = null;
+  let remainingDays: number | null = null;
   let sawAny = false;
 
   for (const grp of groups) {
+    const grpType = String(grp.freeUnitType ?? grp.tabName ?? grp.freeUnitTypeName ?? '').toLowerCase();
+    // Skip non-data mobile voice/SMS groups if any
+    if (/voice|minute|sms|call/.test(grpType) && !/data|internet|adsl|fbb|vdsl/.test(grpType)) {
+      continue;
+    }
+
     const details =
+      (Array.isArray(grp.freeUnitBeanDetailList) ? grp.freeUnitBeanDetailList : null) ??
       (Array.isArray(grp.freeUnitItemDetail) ? grp.freeUnitItemDetail : null) ??
       (Array.isArray(grp.freeUnitItemDetails) ? grp.freeUnitItemDetails : null) ??
       (Array.isArray(grp.detailList) ? grp.detailList : null) ??
-      [grp];
-    const grpUnit = String(grp.measureUnitName ?? grp.measureUnit ?? grp.unitName ?? 'GB');
+      [];
+    const grpUnit = String(grp.measureUnitName ?? grp.measureUnit ?? grp.unitName ?? '1109');
 
-    for (const rawD of details) {
-      if (!rawD || typeof rawD !== 'object') continue;
-      const d = rawD as Record<string, unknown>;
-      const initRaw = numVal(d.initialAmount ?? d.totalAmount ?? d.initialTotalAmount);
-      const currRaw = numVal(d.currentAmount ?? d.remainAmount ?? d.remainingAmount ?? d.unusedAmount);
-      if (initRaw === null && currRaw === null) continue;
-      const unitLabel = String(d.measureUnitName ?? d.measureUnit ?? d.unitName ?? grpUnit);
-      if (!/gb|mb|kb|tb|byte/i.test(unitLabel) && initRaw !== null && initRaw < 10) {
-        // Skip non-data units (minutes/SMS/points)
-        continue;
-      }
-      const initGb = initRaw !== null ? toGb(initRaw, unitLabel) : 0;
-      const currGb = currRaw !== null ? toGb(currRaw, unitLabel) : 0;
-      const origin = String(d.originType ?? d.freeUnitTypeName ?? d.offeringName ?? grp.freeUnitTypeName ?? '').toLowerCase();
-      const isAddon = /extra|topup|top-up|addon|add-on|gift|bonus|promo|ps|gaming/i.test(origin) && sawAny;
+    if (details.length > 0) {
+      for (const rawD of details) {
+        if (!rawD || typeof rawD !== 'object') continue;
+        const d = rawD as Record<string, unknown>;
+        const initRaw = numVal(d.initialAmount ?? d.totalAmount ?? d.initialTotalAmount);
+        const currRaw = numVal(d.currentAmount ?? d.remainAmount ?? d.remainingAmount ?? d.unusedAmount);
+        if (initRaw === null && currRaw === null) continue;
+        const unitLabel = String(d.measureUnitName ?? d.measureUnit ?? d.unitName ?? grpUnit);
+        if (!/gb|mb|kb|tb|byte|1106|1107|1108|1109|1110/i.test(unitLabel)) {
+          continue;
+        }
+        const initGb = initRaw !== null ? toGb(initRaw, unitLabel) : 0;
+        const currGb = currRaw !== null ? toGb(currRaw, unitLabel) : 0;
+        const expDays = numVal(d.remainingDaysForRenewal);
+        // Skip dead legacy/forever zero-remaining rollover buckets (e.g. 52 GB / 0 remain / 3652 days)
+        if (currGb <= 0 && expDays !== null && expDays > 365) {
+          continue;
+        }
 
-      if (isAddon) {
-        extraRemain += currGb;
-      } else {
-        mainTotal += initGb;
-        mainRemain += currGb;
+        const origin = String(d.originType ?? d.offeringName ?? d.itemCode ?? '').toLowerCase();
+        const isExtra =
+          /extra|topup|top-up|addon|add-on|gift|bonus|promo|c_free_data|cvm/i.test(origin) &&
+          !/main quota|main bundle/.test(origin);
+
+        if (isExtra) {
+          extraTotal += initGb;
+          extraRemain += currGb;
+        } else {
+          mainTotal += initGb;
+          mainRemain += currGb;
+          const eff = parseTimestampMs(d.effectiveTime ?? d.startDate);
+          const exp = parseTimestampMs(d.expireTime ?? d.expiryDate ?? d.endDate);
+          if (eff !== null && (cycleStartTs === null || eff < cycleStartTs)) cycleStartTs = eff;
+          if (exp !== null && exp < 4000000000000 && (renewalTs === null || exp > renewalTs)) renewalTs = exp;
+          if (expDays !== null && expDays <= 365 && remainingDays === null) remainingDays = Math.round(expDays);
+        }
         sawAny = true;
       }
-
-      const eff = parseTimestampMs(d.effectiveTime ?? d.startDate ?? d.cycleStartDate);
-      const exp = parseTimestampMs(d.expireTime ?? d.expiryDate ?? d.endDate ?? d.renewalDate);
-      if (eff !== null && (cycleStartTs === null || eff < cycleStartTs)) cycleStartTs = eff;
-      if (exp !== null && (renewalTs === null || exp > renewalTs)) renewalTs = exp;
+    } else {
+      const initRaw = numVal(grp.total ?? grp.initialAmount);
+      const currRaw = numVal(grp.actualRemain ?? grp.remain ?? grp.currentAmount);
+      if (initRaw !== null || currRaw !== null) {
+        mainTotal += initRaw !== null ? toGb(initRaw, grpUnit) : 0;
+        mainRemain += currRaw !== null ? toGb(currRaw, grpUnit) : 0;
+        const eff = parseTimestampMs(grp.effectiveTime);
+        const exp = parseTimestampMs(grp.expireTime);
+        if (eff !== null) cycleStartTs = eff;
+        if (exp !== null && exp < 4000000000000) renewalTs = exp;
+        sawAny = true;
+      }
     }
   }
 
   if (!sawAny) {
-    return { totalGb: null, usedGb: null, remainingGb: null, extraGb: null, cycleStartTs, renewalTs };
+    return { totalGb: null, usedGb: null, remainingGb: null, extraGb: null, cycleStartTs, renewalTs, remainingDays };
   }
-  const totalGb = Math.round(mainTotal * 100) / 100;
-  const remainingGb = Math.round(mainRemain * 100) / 100;
-  const usedGb = Math.round(Math.max(0, mainTotal - mainRemain) * 100) / 100;
-  const extraGb = extraRemain > 0 ? Math.round(extraRemain * 100) / 100 : 0;
-  return { totalGb, usedGb, remainingGb, extraGb, cycleStartTs, renewalTs };
+  const combinedTotal = mainTotal + extraTotal;
+  const combinedRemain = mainRemain + extraRemain;
+  return {
+    totalGb: Math.round(combinedTotal * 100) / 100,
+    usedGb: Math.round(Math.max(0, combinedTotal - combinedRemain) * 100) / 100,
+    remainingGb: Math.round(combinedRemain * 100) / 100,
+    extraGb: extraRemain > 0 ? Math.round(extraRemain * 100) / 100 : 0,
+    cycleStartTs,
+    renewalTs,
+    remainingDays,
+  };
 }
 
-function parseOfferMetadata(offersResp: Record<string, unknown>): {
+export function parseOfferMetadata(offersResp: Record<string, unknown>): {
   mainOfferId: string | null;
   planName: string | null;
   planSpeedMbps: number | null;
+  planQuotaGb: number | null;
   renewalCostEgp: number | null;
   renewalTs: number | null;
   remainingDays: number | null;
@@ -273,18 +363,49 @@ function parseOfferMetadata(offersResp: Record<string, unknown>): {
       ? (body.offerings as Record<string, unknown>[])
       : [];
   const main =
-    list.find((o) => o.main === true || o.isMain === 'Y' || o.mainOfferingId) ?? list[0] ?? null;
+    list.find((o) => o.main === true || o.isMain === 'Y') ??
+    list.find((o) => o.mainOfferingId) ??
+    list[0] ??
+    null;
   if (!main) {
-    return { mainOfferId: null, planName: null, planSpeedMbps: null, renewalCostEgp: null, renewalTs: null, remainingDays: null };
+    return {
+      mainOfferId: null,
+      planName: null,
+      planSpeedMbps: null,
+      planQuotaGb: null,
+      renewalCostEgp: null,
+      renewalTs: null,
+      remainingDays: null,
+    };
   }
-  const mainOfferId = main.mainOfferingId ? String(main.mainOfferingId) : main.offeringId ? String(main.offeringId) : null;
+  const mainOfferId = main.mainOfferingId ? String(main.mainOfferingId) : main.offerId ? String(main.offerId) : main.offeringId ? String(main.offeringId) : null;
   const planName = String(main.offerEnName ?? main.offeringName ?? main.offerArName ?? '').trim() || null;
+  const props = Array.isArray(main.property) ? (main.property as Array<{ id?: string; value?: string }>) : [];
+  const propVal = (id: string): number | null => {
+    const p = props.find((x) => String(x.id ?? '').toUpperCase() === id.toUpperCase());
+    return p ? numVal(p.value) : null;
+  };
+  const dlKbps = propVal('C_O_DOWNLOAD_RATE_NORMAL');
   const speedMatch = planName?.match(/(\d{2,3})\s*(?:Mbps|M\b)/i);
-  const planSpeedMbps = speedMatch ? Number(speedMatch[1]) : null;
-  const renewalCostEgp = numVal(main.renewalCost ?? main.price ?? main.recurringFee);
-  const renewalTs = parseTimestampMs(main.renewalDate ?? main.expiryDate ?? main.expireTime);
+  const planSpeedMbps = dlKbps ? Math.round(dlKbps / 1024) : speedMatch ? Number(speedMatch[1]) : null;
+  const planQuotaGb = propVal('C_O_Limited_QUOTA');
+  const rawPrice = numVal(main.renewalCost ?? main.price ?? main.recurringFee ?? propVal('C_O_MONTHLY_FEE'));
+  // WE BES monetary units are 1/10000 EGP (e.g. 16500000 = 1650.00 EGP)
+  const renewalCostEgp = rawPrice !== null ? (rawPrice >= 10_000 ? Math.round((rawPrice / 10_000) * 100) / 100 : rawPrice) : null;
+  const rawRenew = parseTimestampMs(main.renewalDate ?? main.expiryDate ?? main.expireTime);
+  const renewalTs = rawRenew !== null && rawRenew < 4000000000000 ? rawRenew : null;
   const remainingDays = numVal(main.remainingDaysForRenewal ?? main.remainingDays);
-  return { mainOfferId, planName, planSpeedMbps, renewalCostEgp, renewalTs, remainingDays };
+  return { mainOfferId, planName, planSpeedMbps, planQuotaGb, renewalCostEgp, renewalTs, remainingDays };
+}
+
+export function parseBalanceEgp(balResp: Record<string, unknown>): number | null {
+  const body = (balResp.body as Record<string, unknown> | undefined) ?? {};
+  const infoList = Array.isArray(body.balanceInfo) ? (body.balanceInfo as Array<Record<string, unknown>>) : [];
+  const mainBal = infoList.find((b) => String(b.balanceType ?? '').includes('MAIN')) ?? infoList[0];
+  const rawAmt = numVal(mainBal?.totalAmount ?? body.balance ?? body.totalBalance ?? body.acctBalance);
+  if (rawAmt === null) return null;
+  // WE BES stores EGP in 1/10000 units (e.g. 853374 = 85.34 EGP)
+  return Math.round((rawAmt / 10_000) * 100) / 100;
 }
 
 function retOk(resp: Record<string, unknown>): boolean {
@@ -315,8 +436,9 @@ function currentWanTotalBytes(db: Database.Database, wanId: number | null): numb
 
 export class MyWeQuotaService {
   private pendingChallenges = new Map<string, PendingCaptchaChallenge>();
-  private cachedSession: CachedWeSession | null = null;
   private blockedUntilTs = 0;
+  private backgroundCaptchaBackoffUntilTs = 0;
+  private syncInFlight: Promise<MyWeSyncResult> | null = null;
 
   private cleanupExpired(): void {
     const now = Date.now();
@@ -326,21 +448,51 @@ export class MyWeQuotaService {
         this.pendingChallenges.delete(id);
       }
     }
-    if (this.cachedSession && now >= this.cachedSession.expiresAt) {
-      try { fs.unlinkSync(this.cachedSession.cookieFile); } catch {}
-      this.cachedSession = null;
+  }
+
+  /**
+   * Automatic background sync called every ~20 minutes by Sampler:
+   * 1. Reuses disk-persisted WE session cookies + tokens (`validateToken` / `refreshAppToken`) so it
+   *    stays logged in across restarts and days without needing re-login.
+   * 2. If session expired, attempts a silent `GenerateCaptcha` (`requireInteraction === false`);
+   *    if WE requests human CAPTCHA (`requireInteraction === true`), backs off cleanly for 60m
+   *    without retrying or triggering lockouts (dashboard continues ticking via `wan_samples` delta).
+   */
+  async backgroundSync(db: Database.Database): Promise<void> {
+    const now = Date.now();
+    if (now < this.blockedUntilTs || now < this.backgroundCaptchaBackoffUntilTs) return;
+    const res = await this.sync(db, { interactive: false });
+    if (res.ok && res.status === 'captcha_required') {
+      this.backgroundCaptchaBackoffUntilTs = Date.now() + CAPTCHA_BG_COOLDOWN_MS;
+      log.info('mywe: background sync paused — WE requested human CAPTCHA; local wan_samples hybrid continues');
     }
   }
 
   /**
-   * Attempt to sync all WE FBB lines.
-   * - Reuses active in-memory session when still valid.
-   * - Calls WE GenerateCaptcha; if WE returns `requireInteraction: false`, logs in silently.
-   * - If WE returns `requireInteraction: true`, NEVER bypasses or solves the CAPTCHA —
-   *   returns the official CAPTCHA image for the human owner to complete in the UI.
+   * Sync all WE FBB lines.
+   * - First tries the disk-persisted session (cookies + csrfToken + utoken), refreshing the app token
+   *   when supported so the user does NOT have to log in daily.
+   * - Only falls back to `GenerateCaptcha` + `userAuthenticate` if no valid session exists.
+   * - NEVER bypasses or solves a CAPTCHA automatically; when `requireInteraction === true`, pauses and
+   *   returns the official WE CAPTCHA image for human input in the UI.
    */
-  async sync(db: Database.Database, opts?: { forceFreshLogin?: boolean }): Promise<MyWeSyncResult> {
+  async sync(
+    db: Database.Database,
+    opts?: { forceFreshLogin?: boolean; interactive?: boolean },
+  ): Promise<MyWeSyncResult> {
+    if (this.syncInFlight) return this.syncInFlight;
+    this.syncInFlight = this.doSync(db, opts).finally(() => {
+      this.syncInFlight = null;
+    });
+    return this.syncInFlight;
+  }
+
+  private async doSync(
+    db: Database.Database,
+    opts?: { forceFreshLogin?: boolean; interactive?: boolean },
+  ): Promise<MyWeSyncResult> {
     this.cleanupExpired();
+    const interactive = opts?.interactive !== false;
     const cfg = loadWanIspConfig();
     if (!cfg.myWe || !cfg.myWe.loginId || !cfg.myWe.password) {
       return { ok: false, status: 'not_configured', error: 'إعدادات حساب My WE غير مضافة بعد' };
@@ -351,19 +503,26 @@ export class MyWeQuotaService {
       return { ok: false, status: 'blocked', error: `WE حظرت المحاولات مؤقتاً — انتظر ${mins} دقيقة` };
     }
 
-    // 1. Reuse cached session if still warm
-    if (!opts?.forceFreshLogin && this.cachedSession && now < this.cachedSession.expiresAt) {
-      try {
-        const lines = await this.fetchAllAssociatedFbbLines(db, this.cachedSession, cfg.myWe);
-        return { ok: true, status: 'synced', lines, cachedSession: true };
-      } catch (e) {
-        log.warn('mywe: cached session expired or failed, starting fresh handshake', String(e));
-        try { fs.unlinkSync(this.cachedSession.cookieFile); } catch {}
-        this.cachedSession = null;
+    // 1. Try disk-persisted session first (survives restarts + slides expiration via keep-alive)
+    if (!opts?.forceFreshLogin) {
+      const persisted = loadPersistedSession();
+      if (persisted) {
+        const cj = defaultCookieJarPath();
+        try {
+          await this.tryKeepAliveToken(persisted, cj);
+          const lines = await this.fetchAllAssociatedFbbLines(db, persisted, cj, cfg.myWe);
+          persisted.lastUsedAt = Date.now();
+          savePersistedSession(persisted);
+          this.backgroundCaptchaBackoffUntilTs = 0;
+          return { ok: true, status: 'synced', lines, cachedSession: true };
+        } catch (e) {
+          log.warn('mywe: persisted session expired, attempting clean re-auth', String(e));
+          clearPersistedSession();
+        }
       }
     }
 
-    // 2. Fresh login handshake (strictly human-in-the-loop if CAPTCHA image is required)
+    // 2. Fresh login handshake (strictly human-in-the-loop if WE demands a CAPTCHA image)
     const cookieFile = path.join(os.tmpdir(), `mywe-${process.pid}-${crypto.randomBytes(6).toString('hex')}.cj`);
     try {
       await seedCookies(cookieFile);
@@ -382,14 +541,24 @@ export class MyWeQuotaService {
       }
 
       const requireInteraction = Boolean(cap.requireInteraction);
-      const captchaDataUri = typeof cap.captcha === 'string' && cap.captcha.startsWith('data:image')
-        ? cap.captcha
-        : typeof cap.captcha === 'string' && cap.captcha.length > 30
-          ? `data:image/jpeg;base64,${cap.captcha}`
-          : '';
+      const captchaDataUri =
+        typeof cap.captcha === 'string' && cap.captcha.startsWith('data:image')
+          ? cap.captcha
+          : typeof cap.captcha === 'string' && cap.captcha.length > 30
+            ? `data:image/jpeg;base64,${cap.captcha}`
+            : '';
 
       if (requireInteraction || captchaDataUri) {
-        // NEVER solve or bypass CAPTCHA automatically — pause and return the image for human entry.
+        if (!interactive) {
+          try { fs.unlinkSync(cookieFile); } catch {}
+          return {
+            ok: true,
+            status: 'captcha_required',
+            challengeId: '',
+            captchaDataUri: '',
+            expiresAt: Date.now(),
+          };
+        }
         const challengeId = crypto.randomBytes(12).toString('hex');
         const expiresAt = Date.now() + CHALLENGE_TTL_MS;
         this.pendingChallenges.set(challengeId, {
@@ -425,6 +594,37 @@ export class MyWeQuotaService {
       const msg = String(e).slice(0, 240);
       log.warn('mywe: sync failed', msg);
       return { ok: false, status: 'error', error: msg };
+    }
+  }
+
+  /** Best-effort official token keep-alive (`validateToken` / `refreshAppToken`) to keep session alive. */
+  private async tryKeepAliveToken(session: PersistedWeSession, cookieFile: string): Promise<void> {
+    const hdr: Record<string, string> = {
+      channelId: '702',
+      isSelfcare: 'true',
+      csrftoken: session.csrfToken,
+    };
+    if (session.utoken) hdr['u-token'] = session.utoken;
+
+    // 1. Lightweight sliding session touch
+    await runCurlJson(`${MYWE_API}/v1/auth/validateToken`, cookieFile, {}, hdr, 8_000).catch(() => null);
+
+    // 2. If WE issued a refresh token or session is older than 12 minutes, try official refreshAppToken
+    if (Date.now() - session.lastUsedAt > 12 * 60 * 1000) {
+      const ref = await runCurlJson(
+        `${MYWE_API}/cz/v1/common/refreshAppToken`,
+        cookieFile,
+        { loginId: session.loginId || session.servNumber, servNumber: session.servNumber },
+        hdr,
+        8_000,
+      ).catch(() => null);
+      if (ref && retOk(ref)) {
+        const b = (ref.body as Record<string, unknown> | undefined) ?? {};
+        const nextTok = String(b.token ?? b.indiv_login_token ?? b.mindiv_login_token ?? '').trim();
+        const nextRef = String(b.refresh_token ?? b.mrefresh_token ?? '').trim();
+        if (nextTok) session.csrfToken = nextTok;
+        if (nextRef) session.refreshToken = nextRef;
+      }
     }
   }
 
@@ -501,6 +701,7 @@ export class MyWeQuotaService {
     const body = (auth.body as Record<string, unknown>) ?? {};
     const csrfToken = String(body.token ?? '');
     const utoken = body.utoken ? String(body.utoken) : body.uToken ? String(body.uToken) : null;
+    const refreshToken = body.refresh_token ? String(body.refresh_token) : body.mrefresh_token ? String(body.mrefresh_token) : null;
     const sub = (body.subscriber as Record<string, unknown>) ?? {};
     const subscriberId = String(sub.subscriberId ?? '');
     const servNumber = String(sub.servNumber ?? loginAcctId);
@@ -512,26 +713,30 @@ export class MyWeQuotaService {
       return { ok: false, status: 'error', error: 'WE auth response missing token/subscriberId' };
     }
 
-    if (this.cachedSession) {
-      try { fs.unlinkSync(this.cachedSession.cookieFile); } catch {}
-    }
-    this.cachedSession = {
-      cookieFile,
+    const now = Date.now();
+    const persisted: PersistedWeSession = {
+      loginId: loginAcctId,
       csrfToken,
       utoken,
+      refreshToken,
       subscriberId,
       servNumber,
       ownerName,
-      expiresAt: Date.now() + SESSION_TTL_MS,
+      savedAt: now,
+      lastUsedAt: now,
     };
+    savePersistedSession(persisted, cookieFile);
+    try { fs.unlinkSync(cookieFile); } catch {}
 
-    const lines = await this.fetchAllAssociatedFbbLines(db, this.cachedSession, weCfg);
+    this.backgroundCaptchaBackoffUntilTs = 0;
+    const lines = await this.fetchAllAssociatedFbbLines(db, persisted, defaultCookieJarPath(), weCfg);
     return { ok: true, status: 'synced', lines, cachedSession: false };
   }
 
   private async fetchAllAssociatedFbbLines(
     db: Database.Database,
-    session: CachedWeSession,
+    session: PersistedWeSession,
+    cookieFile: string,
     weCfg: MyWeAccountConfig,
   ): Promise<MyWeLineQuotaRecord[]> {
     const hdrMaster: Record<string, string> = {
@@ -543,7 +748,7 @@ export class MyWeQuotaService {
 
     const assocResp = await runCurlJson(
       `${MYWE_API}/v1/account/getAssociatedLines`,
-      session.cookieFile,
+      cookieFile,
       { subscriberId: session.subscriberId, serviceNumber: session.servNumber },
       hdrMaster,
     );
@@ -556,15 +761,13 @@ export class MyWeQuotaService {
       ? (assocBody.AssociatedNumbers as Array<Record<string, unknown>>)
       : [];
 
-    // Collect all FBB broadband lines from account dropdown
     const fbbItems = assocRaw.filter((item) =>
       String(item.servNumber ?? '').toUpperCase().startsWith('FBB'),
     );
 
-    // Load existing WAN mappings & DSL PPPoE usernames from DB + config
     const dslRows = db
-      .prepare(`SELECT wan_id, pppoe_username, wan_ipv4 FROM wan_dsl_status`)
-      .all() as Array<{ wan_id: number; pppoe_username: string | null; wan_ipv4: string | null }>;
+      .prepare(`SELECT wan_id, modem_serial, pppoe_username, wan_ipv4 FROM wan_dsl_status`)
+      .all() as Array<{ wan_id: number; modem_serial: string | null; pppoe_username: string | null; wan_ipv4: string | null }>;
     const existingQuotaRows = db
       .prepare(`SELECT service_number, wan_id, pppoe_username FROM wan_isp_quota`)
       .all() as Array<{ service_number: string; wan_id: number | null; pppoe_username: string | null }>;
@@ -572,12 +775,20 @@ export class MyWeQuotaService {
     const cfgLineBySvc = new Map(weCfg.lines.map((l) => [l.serviceNumber, l]));
     const dbWanBySvc = new Map(existingQuotaRows.map((r) => [r.service_number, r.wan_id]));
     const pppoeToWan = new Map<string, number>();
+    const serialToWan = new Map<string, { wanId: number; pppoeUsername: string | null }>();
     for (const d of dslRows) {
       if (d.pppoe_username) pppoeToWan.set(d.pppoe_username.trim(), Number(d.wan_id));
+      if (d.modem_serial) {
+        serialToWan.set(d.modem_serial.trim().toUpperCase(), {
+          wanId: Number(d.wan_id),
+          pppoeUsername: d.pppoe_username ? d.pppoe_username.trim() : null,
+        });
+      }
     }
 
     const now = Date.now();
     const records: MyWeLineQuotaRecord[] = [];
+    let configDirty = false;
 
     for (const item of fbbItems) {
       const fbbId = String(item.servNumber ?? '').trim();
@@ -586,7 +797,7 @@ export class MyWeQuotaService {
 
       const swResp = await runCurlJson(
         `${MYWE_API}/v1/account/switchAccount`,
-        session.cookieFile,
+        cookieFile,
         { subsId: session.subscriberId, servNumber: fbbId, channel: '702' },
         hdrMaster,
       );
@@ -607,17 +818,17 @@ export class MyWeQuotaService {
         csrftoken: swToken,
       };
 
-      const [offersResp, balResp, subResp] = await Promise.all([
+      const [offersResp, balResp, resResp] = await Promise.all([
         runCurlJson(
           `${MYWE_API}/cz/v1/auth/getSubscribedOfferings`,
-          session.cookieFile,
+          cookieFile,
           { msisdn: fbbId, numberServiceType: 'FBB', groupId: '' },
           hdrSw,
         ).catch(() => ({} as Record<string, unknown>)),
         swAcctId
-          ? runCurlJson(`${MYWE_API}/cbs/ar/queryBalance`, session.cookieFile, { acctId: swAcctId }, hdrSw).catch(() => ({} as Record<string, unknown>))
+          ? runCurlJson(`${MYWE_API}/cbs/ar/queryBalance`, cookieFile, { acctId: swAcctId }, hdrSw).catch(() => ({} as Record<string, unknown>))
           : Promise.resolve({} as Record<string, unknown>),
-        runCurlJson(`${MYWE_API}/cz/v1/customer/querySubscribers`, session.cookieFile, { subscriberId: swSubId }, hdrSw).catch(() => ({} as Record<string, unknown>)),
+        runCurlJson(`${MYWE_API}/v1/customer/queryResourceInst`, cookieFile, { subscriberId: swSubId }, hdrSw).catch(() => ({} as Record<string, unknown>)),
       ]);
 
       const offerMeta = parseOfferMetadata(offersResp);
@@ -626,35 +837,59 @@ export class MyWeQuotaService {
 
       const unitsResp = await runCurlJson(
         `${MYWE_API}/cz/cbs/bb/queryFreeUnit`,
-        session.cookieFile,
+        cookieFile,
         fuReq,
         hdrSw,
       );
 
       const fu = extractFreeUnitQuota(unitsResp);
+      const balEgp = parseBalanceEgp(balResp);
 
-      // Parse balance
-      const balBody = (balResp.body as Record<string, unknown>) ?? {};
-      const balEgp = numVal(
-        balBody.balance ?? balBody.totalBalance ?? balBody.acctBalance ??
-        (Array.isArray(balBody.balanceList) && balBody.balanceList[0]
-          ? (balBody.balanceList[0] as Record<string, unknown>).balanceAmount
-          : null),
-      );
-
-      // Try to detect PPPoE username or account code from subscriber payload to auto-match WAN1/WAN2
-      const serializedSub = JSON.stringify({ swSub, swAcct, subResp });
+      // 100% deterministic auto-mapping to WAN1/WAN2:
+      // 1) Hardware modem serial match (`queryResourceInst.body.resources[].beginIdentityId` == `wan_dsl_status.modem_serial`)
+      // 2) Exact WE BES subscriberId + 1 == PPPoE username match
+      // 3) Saved config / DB mapping fallback
       let matchedPppoe: string | null = cfgLineBySvc.get(serviceNumber)?.pppoeUsername ?? null;
       let resolvedWanId: number | null =
         cfgLineBySvc.get(serviceNumber)?.wanId ?? dbWanBySvc.get(serviceNumber) ?? null;
 
-      for (const [pppoeUser, wanId] of pppoeToWan.entries()) {
-        if (serializedSub.includes(pppoeUser)) {
-          matchedPppoe = pppoeUser;
-          resolvedWanId = wanId;
+      const resList = Array.isArray((resResp.body as Record<string, unknown> | undefined)?.resources)
+        ? ((resResp.body as Record<string, unknown>).resources as Array<Record<string, unknown>>)
+        : [];
+      for (const res of resList) {
+        const sn = String(res.beginIdentityId ?? res.endIdentityId ?? '').trim().toUpperCase();
+        if (sn && serialToWan.has(sn)) {
+          const hit = serialToWan.get(sn)!;
+          resolvedWanId = hit.wanId;
+          matchedPppoe = hit.pppoeUsername;
           break;
         }
       }
+      if (resolvedWanId === null && /^\d+$/.test(swSubId)) {
+        const nextId = String(Number(swSubId) + 1);
+        if (pppoeToWan.has(nextId)) {
+          resolvedWanId = pppoeToWan.get(nextId)!;
+          matchedPppoe = nextId;
+        }
+      }
+
+      // Persist auto-detected WAN mapping into ~/.config/egphp-owner/tenda-wan-isp.json
+      if (resolvedWanId !== null) {
+        const existingCfg = cfgLineBySvc.get(serviceNumber);
+        if (existingCfg && existingCfg.wanId !== resolvedWanId) {
+          existingCfg.wanId = resolvedWanId;
+          existingCfg.pppoeUsername = matchedPppoe;
+          configDirty = true;
+        }
+      }
+
+      // On WE GOLD postpaid right after cycle rollover, WE temporarily returns 0.1 GB placeholder while C_O_Limited_QUOTA holds the plan's real GB cap (e.g. 600 GB)
+      const isPlaceholderQuota =
+        fu.totalGb !== null && fu.totalGb <= 1 && offerMeta.planQuotaGb !== null && offerMeta.planQuotaGb >= 50;
+      const effectiveTotalGb = isPlaceholderQuota ? offerMeta.planQuotaGb : (fu.totalGb ?? offerMeta.planQuotaGb);
+      const effectiveRemainingGb = isPlaceholderQuota ? offerMeta.planQuotaGb : fu.remainingGb;
+      const effectiveUsedGb =
+        isPlaceholderQuota ? 0 : fu.usedGb;
 
       const renewalTs = fu.renewalTs ?? offerMeta.renewalTs;
       const remainingDays =
@@ -662,7 +897,7 @@ export class MyWeQuotaService {
           ? Math.max(0, Math.ceil((renewalTs - now) / (24 * 60 * 60 * 1000)))
           : offerMeta.remainingDays !== null
             ? Math.round(offerMeta.remainingDays)
-            : null;
+            : fu.remainingDays;
 
       const statusCode = String(swSub.status ?? '');
       const statusText = statusCode === '2' ? 'Active' : statusCode === '3' ? 'Suspended' : statusCode || 'Active';
@@ -679,11 +914,11 @@ export class MyWeQuotaService {
         planName: offerMeta.planName,
         planSpeedMbps: offerMeta.planSpeedMbps,
         status: statusText,
-        totalGb: fu.totalGb,
-        usedGb: fu.usedGb,
-        remainingGb: fu.remainingGb,
+        totalGb: effectiveTotalGb,
+        usedGb: effectiveUsedGb,
+        remainingGb: effectiveRemainingGb,
         extraGb: fu.extraGb,
-        balanceEgp: balEgp !== null ? Math.round(balEgp * 100) / 100 : null,
+        balanceEgp: balEgp,
         renewalCostEgp: offerMeta.renewalCostEgp,
         cycleStartTs: fu.cycleStartTs,
         renewalTs,
@@ -694,6 +929,7 @@ export class MyWeQuotaService {
         rawJson: JSON.stringify({
           offerMeta,
           freeUnitSummary: fu,
+          isPlaceholderQuota,
           subscriberStatus: statusCode,
         }),
       };
@@ -703,17 +939,26 @@ export class MyWeQuotaService {
       log.info('mywe: synced broadband line', {
         serviceNumber,
         wanId: resolvedWanId,
+        pppoe: matchedPppoe,
         plan: rec.planName,
         remainingGb: rec.remainingGb,
         totalGb: rec.totalGb,
+        extraGb: rec.extraGb,
         remainingDays: rec.remainingDays,
       });
     }
 
-    // Switch back cleanly to primary account
+    if (configDirty) {
+      const fullCfg = loadWanIspConfig();
+      if (fullCfg.myWe) {
+        fullCfg.myWe.lines = weCfg.lines;
+        saveWanIspConfig(fullCfg);
+      }
+    }
+
     await runCurlJson(
       `${MYWE_API}/v1/account/switchAccount`,
-      session.cookieFile,
+      cookieFile,
       { subsId: session.subscriberId, servNumber: session.servNumber, channel: '702' },
       hdrMaster,
     ).catch(() => {});
@@ -772,7 +1017,6 @@ export function mapWeLineToWan(
   const cleanSvc = serviceNumber.trim();
   const txn = db.transaction(() => {
     if (wanId !== null) {
-      // Unassign any other line previously mapped to this wanId
       db.prepare(`UPDATE wan_isp_quota SET wan_id = NULL WHERE wan_id = ? AND service_number != ?`).run(wanId, cleanSvc);
     }
     const bytesAtSync = currentWanTotalBytes(db, wanId);
@@ -790,7 +1034,6 @@ export function mapWeLineToWan(
   });
   txn();
 
-  // Also persist mapping in ~/.config/egphp-owner/tenda-wan-isp.json
   const cfg = loadWanIspConfig();
   if (cfg.myWe) {
     let found = false;

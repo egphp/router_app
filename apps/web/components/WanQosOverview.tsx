@@ -651,7 +651,7 @@ export function WanQosOverview() {
                             </span>
                           )}
                         </div>
-                        <div className="flex items-baseline justify-between gap-2 text-xs">
+                        <div className="flex items-baseline justify-between gap-2 text-xs flex-wrap">
                           <span className="font-semibold tabular-nums" style={{ color: pct !== null && pct <= 15 ? 'var(--coral)' : 'var(--mint)' }}>
                             متبقي <bdi dir="ltr" className="font-mono">{remGb.toFixed(1)} GB</bdi>
                             {totGb !== null ? (
@@ -659,13 +659,24 @@ export function WanQosOverview() {
                                 {' '}من <bdi dir="ltr" className="font-mono">{totGb.toFixed(0)} GB</bdi>
                               </span>
                             ) : null}
+                            {quota.extra_gb !== null && quota.extra_gb > 0 ? (
+                              <span className="font-normal text-[10px]" style={{ color: 'var(--ice)' }}>
+                                {' '}(منها <bdi dir="ltr" className="font-mono">+{quota.extra_gb.toFixed(0)}G</bdi> إضافي)
+                              </span>
+                            ) : null}
                           </span>
-                          {quota.balance_egp !== null && (
+                          {quota.balance_egp !== null && quota.balance_egp > 0 && (
                             <span className="text-[11px] tabular-nums" style={{ color: 'var(--text-3)' }}>
-                              رصيد <bdi dir="ltr" className="font-mono">{quota.balance_egp.toFixed(1)} EGP</bdi>
+                              رصيد <bdi dir="ltr" className="font-mono">{quota.balance_egp.toFixed(1)} ج</bdi>
                             </span>
                           )}
                         </div>
+                        {quota.plan_name && (
+                          <div className="flex items-center justify-between gap-2 text-[10px]" style={{ color: 'var(--text-3)' }}>
+                            <span className="truncate" dir="ltr">{quota.plan_name}</span>
+                            {quota.synced_at > 0 && <span className="shrink-0">تحديث {timeAgo(quota.synced_at)}</span>}
+                          </div>
+                        )}
                         {pct !== null && (
                           <div className="h-1.5 w-full rounded-full overflow-hidden bg-[var(--bg)]/80">
                             <div

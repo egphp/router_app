@@ -9,6 +9,7 @@ import { SyslogServer } from './syslog-server.js';
 import { TelegramNotifier } from './telegram-notifier.js';
 import { EnrichmentWorker } from './enrichment.js';
 import { QosScheduleRunner } from './qos-scheduler.js';
+import { MyWeQuotaService } from './mywe-quota-client.js';
 import { log } from './logger.js';
 
 function resolveRepoRoot(): string {
@@ -29,13 +30,14 @@ async function main() {
 
   const router = new RouterClient(cfg.routerHost, cfg.routerPassword);
   const ipc = new IpcBroadcaster(cfg.ipcSocket);
-  const sampler = new Sampler(db, router, ipc, cfg.pollIntervalMs);
+  const myWeService = new MyWeQuotaService();
+  const sampler = new Sampler(db, router, ipc, cfg.pollIntervalMs, myWeService);
   const qosScheduler = new QosScheduleRunner(db, router, async () => {
     await sampler.refreshTrafficControls();
   });
 
   const controlPort = Number(process.env.CONTROL_PORT ?? 3031);
-  const controlServer = startControlServer(controlPort, router, resolveRepoRoot(), sampler, db, qosScheduler);
+  const controlServer = startControlServer(controlPort, router, resolveRepoRoot(), sampler, db, qosScheduler, myWeService);
 
   const syslogPort = Number(process.env.SYSLOG_PORT ?? 514);
   const syslog = new SyslogServer(db, syslogPort);

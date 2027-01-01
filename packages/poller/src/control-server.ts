@@ -26,7 +26,6 @@ import { pollAllUpstreamDslModems } from './huawei-dsl-client.js';
 import { MyWeQuotaService, mapWeLineToWan } from './mywe-quota-client.js';
 
 const MAX_BODY_BYTES = 16 * 1024;
-const myWeService = new MyWeQuotaService();
 
 /**
  * Local-only HTTP control plane. The Next.js web app talks to this server-to-server when the user
@@ -39,7 +38,9 @@ export function startControlServer(
   sampler?: Sampler,
   db?: Database.Database,
   qosScheduler?: QosScheduleRunner,
+  sharedMyWeService?: MyWeQuotaService,
 ): http.Server {
+  const myWeService = sharedMyWeService ?? new MyWeQuotaService();
   const envPath = path.resolve(repoRoot, '.env');
 
   const server = http.createServer(async (req, res) => {

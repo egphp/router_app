@@ -32,6 +32,7 @@ import {
   syncPortMappingsToDb,
 } from './wan-public-ip.js';
 import { pollAllUpstreamDslModems } from './huawei-dsl-client.js';
+import { MyWeQuotaService } from './mywe-quota-client.js';
 
 export interface RouterTelemetry {
   ts: number;
@@ -45,6 +46,8 @@ export class Sampler {
   private logPullTimer: NodeJS.Timeout | null = null;
   private reservationTimer: NodeJS.Timeout | null = null;
   private dslTimer: NodeJS.Timeout | null = null;
+  private myWeTimer: NodeJS.Timeout | null = null;
+  private myWeService: MyWeQuotaService;
   private lastUptimeSec = 0;
   private accumulator: Accumulator;
   private wanAccumulator: WanAccumulator;
@@ -67,7 +70,9 @@ export class Sampler {
     private readonly router: RouterClient,
     private readonly ipc: IpcBroadcaster,
     private readonly intervalMs: number,
+    myWeService?: MyWeQuotaService,
   ) {
+    this.myWeService = myWeService ?? new MyWeQuotaService();
     this.accumulator = new Accumulator(db);
     this.wanAccumulator = new WanAccumulator(db);
     this.outage = new OutageMonitor(db);
@@ -137,6 +142,13 @@ export class Sampler {
     this.dslTimer = setInterval(() => {
       this.refreshUpstreamDsl().catch((e) => log.warn('upstream DSL poll failed', String(e)));
     }, 2 * MIN);
+    // Keep persisted My WE session alive and auto-sync quota every 20 minutes (zero daily re-login)
+    setTimeout(() => {
+      this.myWeService.backgroundSync(this.db).catch((e) => log.warn('initial My WE background sync failed', String(e)));
+    }, 12_000);
+    this.myWeTimer = setInterval(() => {
+      this.myWeService.backgroundSync(this.db).catch((e) => log.warn('My WE background sync failed', String(e)));
+    }, 20 * MIN);
   }
 
   stop(): void {
@@ -145,6 +157,7 @@ export class Sampler {
     if (this.rollupTimer) { clearInterval(this.rollupTimer); this.rollupTimer = null; }
     if (this.logPullTimer) { clearInterval(this.logPullTimer); this.logPullTimer = null; }
     if (this.dslTimer) { clearInterval(this.dslTimer); this.dslTimer = null; }
+    if (this.myWeTimer) { clearInterval(this.myWeTimer); this.myWeTimer = null; }
     for (const relay of this.sshRelays.values()) {
       void relay.stop().catch(() => {});
     }
