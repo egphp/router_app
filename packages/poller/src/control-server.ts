@@ -22,8 +22,11 @@ import {
 } from './wan-public-ip.js';
 import { applyProposedRouterAction } from './ai-action-executor.js';
 import type { QosScheduleRunner } from './qos-scheduler.js';
+import { pollAllUpstreamDslModems } from './huawei-dsl-client.js';
+import { MyWeQuotaService, mapWeLineToWan } from './mywe-quota-client.js';
 
 const MAX_BODY_BYTES = 16 * 1024;
+const myWeService = new MyWeQuotaService();
 
 /**
  * Local-only HTTP control plane. The Next.js web app talks to this server-to-server when the user
@@ -139,6 +142,66 @@ export function startControlServer(
           ? await sampler.refreshWanPublicIpsAndSsh({ forceDdnsSync: true })
           : await probeWanPublicIps(db, router, { forceDdnsSync: true });
         res.end(JSON.stringify({ ok: true, publicIps: Object.fromEntries(ips.entries()) }));
+        return;
+      }
+      if (req.url === '/wan-dsl/refresh' && req.method === 'POST') {
+        if (!db) {
+          res.statusCode = 503;
+          res.end(JSON.stringify({ ok: false, error: 'Database handle unavailable' }));
+          return;
+        }
+        const snapshots = await pollAllUpstreamDslModems(db);
+        res.end(JSON.stringify({ ok: true, snapshots }));
+        return;
+      }
+      if (req.url === '/mywe/sync' && req.method === 'POST') {
+        if (!db) {
+          res.statusCode = 503;
+          res.end(JSON.stringify({ ok: false, error: 'Database handle unavailable' }));
+          return;
+        }
+        const body = await readJson(req);
+        const result = await myWeService.sync(db, { forceFreshLogin: Boolean(body.forceFreshLogin) });
+        res.end(JSON.stringify(result));
+        return;
+      }
+      if (req.url === '/mywe/verify-captcha' && req.method === 'POST') {
+        if (!db) {
+          res.statusCode = 503;
+          res.end(JSON.stringify({ ok: false, error: 'Database handle unavailable' }));
+          return;
+        }
+        const body = await readJson(req);
+        const challengeId = typeof body.challengeId === 'string' ? body.challengeId.trim() : '';
+        const code = typeof body.code === 'string' ? body.code.trim() : '';
+        if (!challengeId || !code) {
+          res.statusCode = 400;
+          res.end(JSON.stringify({ ok: false, error: 'challengeId and code are required' }));
+          return;
+        }
+        const result = await myWeService.completeCaptcha(db, challengeId, code);
+        res.end(JSON.stringify(result));
+        return;
+      }
+      if (req.url === '/mywe/map-line' && req.method === 'POST') {
+        if (!db) {
+          res.statusCode = 503;
+          res.end(JSON.stringify({ ok: false, error: 'Database handle unavailable' }));
+          return;
+        }
+        const body = await readJson(req);
+        const serviceNumber = typeof body.serviceNumber === 'string' ? body.serviceNumber.trim() : '';
+        const wanId =
+          body.wanId === null || body.wanId === undefined || body.wanId === ''
+            ? null
+            : Number(body.wanId);
+        if (!serviceNumber || (wanId !== null && (!Number.isInteger(wanId) || wanId < 1 || wanId > 8))) {
+          res.statusCode = 400;
+          res.end(JSON.stringify({ ok: false, error: 'valid serviceNumber and wanId (1..8 or null) required' }));
+          return;
+        }
+        const out = mapWeLineToWan(db, serviceNumber, wanId);
+        res.end(JSON.stringify(out));
         return;
       }
       if (req.url === '/ssh-access' && req.method === 'POST') {

@@ -5,21 +5,80 @@ import { useState } from 'react';
 import useSWR from 'swr';
 import { clsx } from 'clsx';
 import {
+  Activity,
+  AlertTriangle,
+  CalendarClock,
   Check,
   Copy,
+  Database,
   Gauge,
   Globe,
   KeyRound,
+  Link2,
   Loader2,
   Lock,
+  Radio,
   RefreshCw,
   Settings2,
   ShieldCheck,
   Terminal,
 } from 'lucide-react';
 import { fetcher } from '../lib/fetcher';
-import { formatBps, timeAgo } from '../lib/format';
+import { formatBps, formatDuration, timeAgo } from '../lib/format';
 import { MAX_ROUTER_KBS, getWanVisual } from '../lib/control-format';
+
+interface WanDslInfo {
+  wan_id: number;
+  modem_host: string;
+  modem_model: string | null;
+  pppoe_username: string | null;
+  pppoe_ac_name: string | null;
+  dsl_status: string | null;
+  modulation: string | null;
+  data_path: string | null;
+  down_curr_kbps: number | null;
+  up_curr_kbps: number | null;
+  down_max_kbps: number | null;
+  up_max_kbps: number | null;
+  down_snr_db: number | null;
+  up_snr_db: number | null;
+  down_atten_db: number | null;
+  up_atten_db: number | null;
+  showtime_sec: number | null;
+  upgrade_70m_verdict: 'unsupported' | 'marginal' | 'supported' | null;
+  upgrade_70m_reason_ar: string | null;
+  checked_at: number;
+  last_error: string | null;
+}
+
+interface WanQuotaInfo {
+  service_number: string;
+  fbb_id: string;
+  wan_id: number | null;
+  provider: string;
+  pppoe_username: string | null;
+  plan_name: string | null;
+  plan_speed_mbps: number | null;
+  status: string | null;
+  total_gb: number | null;
+  used_gb: number | null;
+  remaining_gb: number | null;
+  estimated_remaining_gb: number | null;
+  wan_delta_gb_since_sync: number;
+  extra_gb: number | null;
+  balance_egp: number | null;
+  renewal_ts: number | null;
+  remaining_days: number | null;
+  synced_at: number;
+  last_error: string | null;
+}
+
+interface WanIspOverviewResponse {
+  ok: boolean;
+  dsl_by_wan: Record<string, WanDslInfo>;
+  quota_by_wan: Record<string, WanQuotaInfo>;
+  all_quota_lines: WanQuotaInfo[];
+}
 
 interface NetworkControlSummaryResponse {
   ok: boolean;
@@ -77,6 +136,22 @@ export function WanQosOverview() {
     refreshInterval: 10000,
     keepPreviousData: true,
   });
+  const { data: ispData, mutate: mutateIsp } = useSWR<WanIspOverviewResponse>('/api/wan-isp', fetcher, {
+    refreshInterval: 30000,
+    keepPreviousData: true,
+  });
+
+  const [refreshingDsl, setRefreshingDsl] = useState(false);
+  const [syncingWe, setSyncingWe] = useState(false);
+  const [weMessage, setWeMessage] = useState<string | null>(null);
+  const [captchaChallenge, setCaptchaChallenge] = useState<{
+    challengeId: string;
+    captchaDataUri: string;
+    expiresAt: number;
+  } | null>(null);
+  const [captchaCode, setCaptchaCode] = useState('');
+  const [submittingCaptcha, setSubmittingCaptcha] = useState(false);
+  const [mappingBusy, setMappingBusy] = useState<string | null>(null);
 
   const [editingGuard, setEditingGuard] = useState(false);
   const [guardEnabled, setGuardEnabled] = useState(true);
@@ -142,6 +217,107 @@ export function WanQosOverview() {
       await mutate();
     } finally {
       setRefreshingIps(false);
+    }
+  };
+
+  const refreshDslNow = async () => {
+    if (refreshingDsl) return;
+    setRefreshingDsl(true);
+    try {
+      await fetch('/api/wan-isp', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'refresh_dsl' }),
+      });
+      await mutateIsp();
+    } finally {
+      setRefreshingDsl(false);
+    }
+  };
+
+  const syncMyWeNow = async () => {
+    if (syncingWe) return;
+    setSyncingWe(true);
+    setWeMessage(null);
+    try {
+      const resp = await fetch('/api/wan-isp', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'sync_mywe' }),
+      });
+      const json = (await resp.json().catch(() => null)) as {
+        ok?: boolean;
+        status?: string;
+        challengeId?: string;
+        captchaDataUri?: string;
+        expiresAt?: number;
+        error?: string;
+      } | null;
+      if (json?.status === 'captcha_required' && json.challengeId) {
+        setCaptchaChallenge({
+          challengeId: json.challengeId,
+          captchaDataUri: json.captchaDataUri || '',
+          expiresAt: json.expiresAt || Date.now() + 180_000,
+        });
+        setCaptchaCode('');
+        setWeMessage('بوابة My WE طلبت رمز التحقق (CAPTCHA) — اكتبه هنا لإتمام القراءة الرسمية للخطين.');
+      } else if (json?.ok && json.status === 'synced') {
+        setCaptchaChallenge(null);
+        setWeMessage('تم تحديث كوتا وتاريخ تجديد خطوط WE بنجاح.');
+      } else {
+        setWeMessage(json?.error || 'تعذر مزامنة كوتا My WE حالياً.');
+      }
+      await mutateIsp();
+    } finally {
+      setSyncingWe(false);
+    }
+  };
+
+  const submitMyWeCaptcha = async (e?: React.FormEvent) => {
+    if (e) e.preventDefault();
+    if (!captchaChallenge || !captchaCode.trim() || submittingCaptcha) return;
+    setSubmittingCaptcha(true);
+    setWeMessage(null);
+    try {
+      const resp = await fetch('/api/wan-isp', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'verify_mywe_captcha',
+          challengeId: captchaChallenge.challengeId,
+          code: captchaCode.trim(),
+        }),
+      });
+      const json = (await resp.json().catch(() => null)) as {
+        ok?: boolean;
+        status?: string;
+        error?: string;
+      } | null;
+      if (json?.ok && json.status === 'synced') {
+        setCaptchaChallenge(null);
+        setCaptchaCode('');
+        setWeMessage('تم تسجيل الدخول وتحديث كوتا خطّي WE بنجاح.');
+      } else {
+        setCaptchaChallenge(null);
+        setWeMessage(json?.error || 'رمز التحقق غير صحيح أو منتهي — اضغط تحديث WE لرمز جديد.');
+      }
+      await mutateIsp();
+    } finally {
+      setSubmittingCaptcha(false);
+    }
+  };
+
+  const assignWeLineToWan = async (serviceNumber: string, wanId: number) => {
+    setMappingBusy(`${serviceNumber}-${wanId}`);
+    try {
+      await fetch('/api/wan-isp', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'map_line', serviceNumber, wanId }),
+      });
+      await mutateIsp();
+    } finally {
+      setMappingBusy(null);
     }
   };
 
@@ -437,6 +613,171 @@ export function WanQosOverview() {
                 ) : null}
                 <span style={{ color: 'var(--peach)' }}>↑ {formatBps(w.up_flux_bps)}</span>
               </div>
+
+              {/* Upstream Huawei HG633 VDSL Physical Line Telemetry + 70M Feasibility */}
+              {(() => {
+                const dsl = ispData?.dsl_by_wan?.[String(w.wan_id)] ?? null;
+                const quota = ispData?.quota_by_wan?.[String(w.wan_id)] ?? null;
+                const remGb = quota?.estimated_remaining_gb ?? quota?.remaining_gb ?? null;
+                const totGb = quota?.total_gb ?? null;
+                const pct =
+                  remGb !== null && totGb !== null && totGb > 0
+                    ? Math.max(0, Math.min(100, Math.round((remGb / totGb) * 100)))
+                    : null;
+                const renewalLabel = quota?.renewal_ts
+                  ? new Date(quota.renewal_ts).toLocaleDateString('ar-EG', { day: 'numeric', month: 'short' })
+                  : null;
+                return (
+                  <div className="space-y-2 pt-1.5 border-t border-[var(--border)]/60">
+                    {quota && remGb !== null ? (
+                      <div className="rounded-lg px-2.5 py-2 bg-[var(--bg-elevated)]/45 space-y-1.5" dir="rtl">
+                        <div className="flex items-center justify-between gap-2 flex-wrap">
+                          <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold" style={{ color: 'var(--text)' }}>
+                            <Database size={12} style={{ color: 'var(--lavender)' }} />
+                            <span>كوتا WE</span>
+                            <bdi dir="ltr" className="font-mono text-[10px] font-normal" style={{ color: 'var(--text-3)' }}>
+                              {quota.service_number}
+                            </bdi>
+                          </span>
+                          {quota.remaining_days !== null && (
+                            <span
+                              className="inline-flex items-center gap-1 text-[11px] font-semibold px-1.5 py-0.5 rounded bg-[var(--bg)]/70 tabular-nums"
+                              style={{ color: quota.remaining_days <= 3 ? 'var(--sun)' : 'var(--ice)' }}
+                            >
+                              <CalendarClock size={11} />
+                              <span>
+                                باقي {quota.remaining_days} يوم{renewalLabel ? ` · ${renewalLabel}` : ''}
+                              </span>
+                            </span>
+                          )}
+                        </div>
+                        <div className="flex items-baseline justify-between gap-2 text-xs">
+                          <span className="font-semibold tabular-nums" style={{ color: pct !== null && pct <= 15 ? 'var(--coral)' : 'var(--mint)' }}>
+                            متبقي <bdi dir="ltr" className="font-mono">{remGb.toFixed(1)} GB</bdi>
+                            {totGb !== null ? (
+                              <span className="font-normal text-[11px]" style={{ color: 'var(--text-3)' }}>
+                                {' '}من <bdi dir="ltr" className="font-mono">{totGb.toFixed(0)} GB</bdi>
+                              </span>
+                            ) : null}
+                          </span>
+                          {quota.balance_egp !== null && (
+                            <span className="text-[11px] tabular-nums" style={{ color: 'var(--text-3)' }}>
+                              رصيد <bdi dir="ltr" className="font-mono">{quota.balance_egp.toFixed(1)} EGP</bdi>
+                            </span>
+                          )}
+                        </div>
+                        {pct !== null && (
+                          <div className="h-1.5 w-full rounded-full overflow-hidden bg-[var(--bg)]/80">
+                            <div
+                              className="h-full rounded-full transition-all"
+                              style={{
+                                width: `${pct}%`,
+                                background: pct <= 15 ? 'var(--coral)' : pct <= 35 ? 'var(--sun)' : 'var(--mint)',
+                              }}
+                            />
+                          </div>
+                        )}
+                      </div>
+                    ) : null}
+
+                    {dsl && dsl.down_curr_kbps !== null ? (
+                      <div className="rounded-lg px-2.5 py-2 bg-[var(--bg-elevated)]/45 space-y-1.5" dir="rtl">
+                        <div className="flex items-center justify-between gap-2 flex-wrap">
+                          <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold" style={{ color: 'var(--text)' }}>
+                            <Radio size={12} style={{ color: dsl.dsl_status === 'Up' ? 'var(--mint)' : 'var(--coral)' }} />
+                            <span>خط VDSL</span>
+                            <bdi dir="ltr" className="font-mono text-[10px] font-normal" style={{ color: 'var(--text-3)' }}>
+                              {dsl.modem_host}
+                            </bdi>
+                          </span>
+                          {dsl.pppoe_username && (
+                            <span className="font-mono text-[10px] tabular-nums" style={{ color: 'var(--text-3)' }} dir="ltr">
+                              ID {dsl.pppoe_username}
+                            </span>
+                          )}
+                        </div>
+                        <div className="grid grid-cols-2 gap-1.5 text-[11px] font-mono tabular-nums" dir="ltr">
+                          <div className="rounded px-2 py-1 bg-[var(--bg)]/55">
+                            <span style={{ color: 'var(--text-3)' }}>Sync </span>
+                            <span className="font-semibold" style={{ color: 'var(--text)' }}>
+                              {(dsl.down_curr_kbps / 1000).toFixed(1)}
+                            </span>
+                            <span style={{ color: 'var(--text-3)' }}>
+                              /{dsl.up_curr_kbps ? (dsl.up_curr_kbps / 1000).toFixed(1) : '?'}M
+                            </span>
+                          </div>
+                          <div className="rounded px-2 py-1 bg-[var(--bg)]/55">
+                            <span style={{ color: 'var(--text-3)' }}>Max </span>
+                            <span
+                              className="font-semibold"
+                              style={{
+                                color:
+                                  dsl.down_max_kbps && dsl.down_max_kbps >= 70000
+                                    ? 'var(--mint)'
+                                    : dsl.down_max_kbps && dsl.down_max_kbps >= 55000
+                                      ? 'var(--sun)'
+                                      : 'var(--coral)',
+                              }}
+                            >
+                              {dsl.down_max_kbps ? (dsl.down_max_kbps / 1000).toFixed(1) : '?'}
+                            </span>
+                            <span style={{ color: 'var(--text-3)' }}>
+                              /{dsl.up_max_kbps ? (dsl.up_max_kbps / 1000).toFixed(1) : '?'}M
+                            </span>
+                          </div>
+                          <div className="rounded px-2 py-1 bg-[var(--bg)]/55">
+                            <span style={{ color: 'var(--text-3)' }}>SNR </span>
+                            <span
+                              className="font-semibold"
+                              style={{ color: dsl.down_snr_db !== null && dsl.down_snr_db < 7.5 ? 'var(--sun)' : 'var(--mint)' }}
+                            >
+                              {dsl.down_snr_db !== null ? `${dsl.down_snr_db.toFixed(1)} dB` : '—'}
+                            </span>
+                          </div>
+                          <div className="rounded px-2 py-1 bg-[var(--bg)]/55">
+                            <span style={{ color: 'var(--text-3)' }}>Atten </span>
+                            <span className="font-semibold" style={{ color: 'var(--text-2)' }}>
+                              {dsl.down_atten_db !== null ? `${dsl.down_atten_db.toFixed(1)} dB` : '—'}
+                            </span>
+                          </div>
+                        </div>
+                        {dsl.upgrade_70m_reason_ar && (
+                          <div
+                            className="text-[11px] leading-relaxed rounded px-2 py-1 flex items-start gap-1.5"
+                            style={{
+                              background:
+                                dsl.upgrade_70m_verdict === 'supported'
+                                  ? 'rgba(63,178,127,0.12)'
+                                  : dsl.upgrade_70m_verdict === 'marginal'
+                                    ? 'rgba(245,185,66,0.12)'
+                                    : 'rgba(242,107,107,0.12)',
+                              color:
+                                dsl.upgrade_70m_verdict === 'supported'
+                                  ? 'var(--mint)'
+                                  : dsl.upgrade_70m_verdict === 'marginal'
+                                    ? 'var(--sun)'
+                                    : 'var(--coral)',
+                            }}
+                          >
+                            {dsl.upgrade_70m_verdict === 'supported' ? (
+                              <Activity size={12} className="shrink-0 mt-0.5" />
+                            ) : (
+                              <AlertTriangle size={12} className="shrink-0 mt-0.5" />
+                            )}
+                            <span>{dsl.upgrade_70m_reason_ar}</span>
+                          </div>
+                        )}
+                        {dsl.showtime_sec !== null && (
+                          <div className="flex items-center justify-between text-[10px]" style={{ color: 'var(--text-3)' }}>
+                            <span>ثبات الخط: <bdi dir="ltr" className="font-mono">{formatDuration(dsl.showtime_sec)}</bdi></span>
+                            <span>آخر فحص: {timeAgo(dsl.checked_at)}</span>
+                          </div>
+                        )}
+                      </div>
+                    ) : null}
+                  </div>
+                );
+              })()}
             </div>
           );
         })}
@@ -542,8 +883,124 @@ export function WanQosOverview() {
               </Link>
             )}
           </div>
+
+          {/* WE Quota & Upstream Huawei HG633 VDSL Sync Controls */}
+          <div className="flex items-center justify-between gap-2 flex-wrap pt-1.5 border-t border-[var(--border)]/60">
+            <span className="text-[11px]" style={{ color: 'var(--text-3)' }}>
+              خطوط WE والمودمات:
+            </span>
+            <div className="inline-flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={refreshDslNow}
+                disabled={refreshingDsl}
+                className="btn-ghost !px-2 !py-0.5 !text-[11px] inline-flex items-center gap-1"
+              >
+                <RefreshCw size={11} className={clsx(refreshingDsl && 'animate-spin')} />
+                <span>فحص DSL</span>
+              </button>
+              <button
+                type="button"
+                onClick={syncMyWeNow}
+                disabled={syncingWe}
+                className="btn-ghost !px-2 !py-0.5 !text-[11px] inline-flex items-center gap-1"
+                style={{ color: 'var(--lavender)' }}
+              >
+                {syncingWe ? <Loader2 size={11} className="animate-spin" /> : <Database size={11} />}
+                <span>تحديث كوتا WE</span>
+              </button>
+            </div>
+          </div>
         </div>
       </div>
+
+      {/* My WE Human-in-the-Loop CAPTCHA Prompt & Unmapped Lines Mapper */}
+      {(captchaChallenge || weMessage || (ispData?.all_quota_lines ?? []).some((l) => l.wan_id === null && l.synced_at > 0)) && (
+        <div
+          className="rounded-xl p-3.5 border border-[var(--border)] bg-[var(--bg-elevated)]/40 flex flex-col gap-3"
+          dir="rtl"
+        >
+          {weMessage && (
+            <div className="text-xs font-medium" style={{ color: 'var(--text)' }}>
+              {weMessage}
+            </div>
+          )}
+
+          {captchaChallenge && (
+            <form onSubmit={submitMyWeCaptcha} className="flex items-center gap-3 flex-wrap">
+              {captchaChallenge.captchaDataUri ? (
+                <img
+                  src={captchaChallenge.captchaDataUri}
+                  alt="My WE verification code"
+                  className="h-11 rounded-lg border border-[var(--border)] bg-white px-1 object-contain"
+                />
+              ) : null}
+              <input
+                type="text"
+                value={captchaCode}
+                onChange={(e) => setCaptchaCode(e.target.value)}
+                placeholder="اكتب رمز الصورة..."
+                dir="ltr"
+                className="input-aurora !py-1.5 !px-3 w-40 font-mono text-sm"
+                autoComplete="off"
+              />
+              <button
+                type="submit"
+                disabled={submittingCaptcha || !captchaCode.trim()}
+                className="btn-primary !py-1.5 !px-3 text-xs inline-flex items-center gap-1.5"
+              >
+                {submittingCaptcha ? <Loader2 size={12} className="animate-spin" /> : <Check size={12} />}
+                <span>تأكيد وسحب الكوتا</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setCaptchaChallenge(null)}
+                className="btn-ghost !py-1.5 !px-2.5 text-xs"
+              >
+                إلغاء
+              </button>
+            </form>
+          )}
+
+          {(ispData?.all_quota_lines ?? [])
+            .filter((l) => l.wan_id === null && l.synced_at > 0)
+            .map((line) => (
+              <div
+                key={line.service_number}
+                className="flex items-center justify-between gap-2 flex-wrap rounded-lg px-2.5 py-2 bg-[var(--bg)]/50 text-xs"
+              >
+                <div className="inline-flex items-center gap-2 flex-wrap">
+                  <Link2 size={13} style={{ color: 'var(--lavender)' }} />
+                  <span>
+                    خط WE <bdi dir="ltr" className="font-mono font-semibold">{line.service_number}</bdi>
+                  </span>
+                  {line.remaining_gb !== null && line.total_gb !== null && (
+                    <span style={{ color: 'var(--mint)' }}>
+                      متبقي <bdi dir="ltr" className="font-mono">{line.remaining_gb.toFixed(1)} / {line.total_gb.toFixed(0)} GB</bdi>
+                    </span>
+                  )}
+                  {line.remaining_days !== null && (
+                    <span style={{ color: 'var(--ice)' }}>· باقي {line.remaining_days} يوم</span>
+                  )}
+                </div>
+                <div className="inline-flex items-center gap-1.5">
+                  <span className="text-[11px]" style={{ color: 'var(--text-3)' }}>اربطه بـ:</span>
+                  {wanItems.map((w) => (
+                    <button
+                      key={w.wan_id}
+                      type="button"
+                      disabled={mappingBusy !== null}
+                      onClick={() => assignWeLineToWan(line.service_number, w.wan_id)}
+                      className="btn-ghost !px-2 !py-0.5 !text-[11px] font-mono"
+                    >
+                      {w.wan_name}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            ))}
+        </div>
+      )}
 
       {/* Inline External SSH Port-Forwarding Drawer */}
       {editingSsh && (

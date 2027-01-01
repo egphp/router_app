@@ -31,6 +31,7 @@ import {
   resolveMultiWanSshVips,
   syncPortMappingsToDb,
 } from './wan-public-ip.js';
+import { pollAllUpstreamDslModems } from './huawei-dsl-client.js';
 
 export interface RouterTelemetry {
   ts: number;
@@ -43,6 +44,7 @@ export class Sampler {
   private rollupTimer: NodeJS.Timeout | null = null;
   private logPullTimer: NodeJS.Timeout | null = null;
   private reservationTimer: NodeJS.Timeout | null = null;
+  private dslTimer: NodeJS.Timeout | null = null;
   private lastUptimeSec = 0;
   private accumulator: Accumulator;
   private wanAccumulator: WanAccumulator;
@@ -128,6 +130,13 @@ export class Sampler {
         .then(() => this.refreshWanPublicIpsAndSsh())
         .catch((e) => log.warn('traffic-controls/public-ip refresh failed', String(e)));
     }, MIN);
+    // Poll upstream Huawei HG633 VDSL modems on startup (after WAN gateways load) and every 2 minutes
+    setTimeout(() => {
+      this.refreshUpstreamDsl().catch((e) => log.warn('initial upstream DSL poll failed', String(e)));
+    }, 4000);
+    this.dslTimer = setInterval(() => {
+      this.refreshUpstreamDsl().catch((e) => log.warn('upstream DSL poll failed', String(e)));
+    }, 2 * MIN);
   }
 
   stop(): void {
@@ -135,6 +144,7 @@ export class Sampler {
     if (this.reservationTimer) { clearInterval(this.reservationTimer); this.reservationTimer = null; }
     if (this.rollupTimer) { clearInterval(this.rollupTimer); this.rollupTimer = null; }
     if (this.logPullTimer) { clearInterval(this.logPullTimer); this.logPullTimer = null; }
+    if (this.dslTimer) { clearInterval(this.dslTimer); this.dslTimer = null; }
     for (const relay of this.sshRelays.values()) {
       void relay.stop().catch(() => {});
     }
@@ -147,6 +157,10 @@ export class Sampler {
 
   getTelemetry(): RouterTelemetry | null {
     return this.telemetry;
+  }
+
+  async refreshUpstreamDsl() {
+    return pollAllUpstreamDslModems(this.db);
   }
 
   async refreshTrafficControls(): Promise<RouterTrafficControlState> {

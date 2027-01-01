@@ -1,0 +1,66 @@
+-- Upstream VDSL modem telemetry (Huawei HG633) and ISP (WE / Telecom Egypt) quota & renewal tracking per WAN.
+-- Credentials live strictly in ~/.config/egphp-owner/tenda-wan-isp.json (0600) and are never stored in SQLite.
+
+CREATE TABLE IF NOT EXISTS wan_dsl_status (
+  wan_id INTEGER PRIMARY KEY,
+  modem_host TEXT NOT NULL,
+  modem_model TEXT,
+  modem_serial TEXT,
+  firmware TEXT,
+  modem_uptime_sec INTEGER,
+  pppoe_username TEXT,
+  pppoe_ac_name TEXT,
+  wan_ipv4 TEXT,
+  wan_gateway_ipv4 TEXT,
+  dsl_status TEXT,
+  modulation TEXT,
+  data_path TEXT,
+  down_curr_kbps INTEGER,
+  up_curr_kbps INTEGER,
+  down_max_kbps INTEGER,
+  up_max_kbps INTEGER,
+  down_snr_db REAL,
+  up_snr_db REAL,
+  down_atten_db REAL,
+  up_atten_db REAL,
+  down_power_dbm REAL,
+  up_power_dbm REAL,
+  inp_down REAL,
+  inp_up REAL,
+  interleave_delay_ds INTEGER,
+  interleave_delay_us INTEGER,
+  showtime_sec INTEGER,
+  upgrade_70m_verdict TEXT,
+  upgrade_70m_reason_ar TEXT,
+  checked_at INTEGER NOT NULL,
+  last_error TEXT
+);
+
+CREATE TABLE IF NOT EXISTS wan_isp_quota (
+  service_number TEXT PRIMARY KEY,
+  fbb_id TEXT NOT NULL,
+  wan_id INTEGER,
+  provider TEXT NOT NULL DEFAULT 'WE',
+  subscriber_id TEXT,
+  account_id TEXT,
+  pppoe_username TEXT,
+  owner_name TEXT,
+  plan_name TEXT,
+  plan_speed_mbps INTEGER,
+  status TEXT,
+  total_gb REAL,
+  used_gb REAL,
+  remaining_gb REAL,
+  extra_gb REAL,
+  balance_egp REAL,
+  renewal_cost_egp REAL,
+  cycle_start_ts INTEGER,
+  renewal_ts INTEGER,
+  remaining_days INTEGER,
+  wan_bytes_at_sync INTEGER,
+  synced_at INTEGER NOT NULL,
+  last_error TEXT,
+  raw_json TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_wan_isp_quota_wan_id ON wan_isp_quota(wan_id);

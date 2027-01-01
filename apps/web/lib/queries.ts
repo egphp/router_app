@@ -1744,3 +1744,171 @@ export function getDeviceStats(mac: string) {
     peak_up_bps: peaks?.peak_up ?? 0,
   };
 }
+
+export interface WanDslRow {
+  wan_id: number;
+  modem_host: string;
+  modem_model: string | null;
+  modem_serial: string | null;
+  firmware: string | null;
+  modem_uptime_sec: number | null;
+  pppoe_username: string | null;
+  pppoe_ac_name: string | null;
+  wan_ipv4: string | null;
+  wan_gateway_ipv4: string | null;
+  dsl_status: string | null;
+  modulation: string | null;
+  data_path: string | null;
+  down_curr_kbps: number | null;
+  up_curr_kbps: number | null;
+  down_max_kbps: number | null;
+  up_max_kbps: number | null;
+  down_snr_db: number | null;
+  up_snr_db: number | null;
+  down_atten_db: number | null;
+  up_atten_db: number | null;
+  down_power_dbm: number | null;
+  up_power_dbm: number | null;
+  inp_down: number | null;
+  inp_up: number | null;
+  interleave_delay_ds: number | null;
+  interleave_delay_us: number | null;
+  showtime_sec: number | null;
+  upgrade_70m_verdict: 'unsupported' | 'marginal' | 'supported' | null;
+  upgrade_70m_reason_ar: string | null;
+  checked_at: number;
+  last_error: string | null;
+}
+
+export interface WanIspQuotaRow {
+  service_number: string;
+  fbb_id: string;
+  wan_id: number | null;
+  provider: string;
+  subscriber_id: string | null;
+  account_id: string | null;
+  pppoe_username: string | null;
+  owner_name: string | null;
+  plan_name: string | null;
+  plan_speed_mbps: number | null;
+  status: string | null;
+  total_gb: number | null;
+  used_gb: number | null;
+  remaining_gb: number | null;
+  estimated_remaining_gb: number | null;
+  wan_delta_gb_since_sync: number;
+  extra_gb: number | null;
+  balance_egp: number | null;
+  renewal_cost_egp: number | null;
+  cycle_start_ts: number | null;
+  renewal_ts: number | null;
+  remaining_days: number | null;
+  synced_at: number;
+  last_error: string | null;
+}
+
+export interface WanIspOverview {
+  dsl_by_wan: Record<number, WanDslRow>;
+  quota_by_wan: Record<number, WanIspQuotaRow>;
+  all_quota_lines: WanIspQuotaRow[];
+}
+
+export function getWanIspOverview(): WanIspOverview {
+  const conn = db();
+  const dslByWan: Record<number, WanDslRow> = {};
+  if (hasTable(conn, 'wan_dsl_status')) {
+    const rows = conn.prepare(`SELECT * FROM wan_dsl_status ORDER BY wan_id ASC`).all() as WanDslRow[];
+    for (const r of rows) {
+      dslByWan[Number(r.wan_id)] = {
+        ...r,
+        wan_id: Number(r.wan_id),
+        down_curr_kbps: r.down_curr_kbps != null ? Number(r.down_curr_kbps) : null,
+        up_curr_kbps: r.up_curr_kbps != null ? Number(r.up_curr_kbps) : null,
+        down_max_kbps: r.down_max_kbps != null ? Number(r.down_max_kbps) : null,
+        up_max_kbps: r.up_max_kbps != null ? Number(r.up_max_kbps) : null,
+        down_snr_db: r.down_snr_db != null ? Number(r.down_snr_db) : null,
+        up_snr_db: r.up_snr_db != null ? Number(r.up_snr_db) : null,
+        down_atten_db: r.down_atten_db != null ? Number(r.down_atten_db) : null,
+        up_atten_db: r.up_atten_db != null ? Number(r.up_atten_db) : null,
+        down_power_dbm: r.down_power_dbm != null ? Number(r.down_power_dbm) : null,
+        up_power_dbm: r.up_power_dbm != null ? Number(r.up_power_dbm) : null,
+        modem_uptime_sec: r.modem_uptime_sec != null ? Number(r.modem_uptime_sec) : null,
+        showtime_sec: r.showtime_sec != null ? Number(r.showtime_sec) : null,
+        checked_at: Number(r.checked_at ?? 0),
+      };
+    }
+  }
+
+  const quotaByWan: Record<number, WanIspQuotaRow> = {};
+  const allQuotaLines: WanIspQuotaRow[] = [];
+  if (hasTable(conn, 'wan_isp_quota')) {
+    const now = Date.now();
+    const rows = conn.prepare(`SELECT * FROM wan_isp_quota ORDER BY wan_id ASC NULLS LAST, service_number ASC`).all() as Array<Record<string, unknown>>;
+    const hasWanSamples = hasTable(conn, 'wan_samples');
+
+    for (const raw of rows) {
+      const wanId = raw.wan_id != null ? Number(raw.wan_id) : null;
+      const syncedAt = Number(raw.synced_at ?? 0);
+      const totalGb = raw.total_gb != null ? Number(raw.total_gb) : null;
+      const usedGb = raw.used_gb != null ? Number(raw.used_gb) : null;
+      const remainingGb = raw.remaining_gb != null ? Number(raw.remaining_gb) : null;
+      const renewalTs = raw.renewal_ts != null ? Number(raw.renewal_ts) : null;
+
+      let wanDeltaGb = 0;
+      if (wanId !== null && syncedAt > 0 && hasWanSamples) {
+        const deltaRow = conn
+          .prepare(`SELECT COALESCE(SUM((down_bytes_per_s + up_bytes_per_s) * 10), 0) AS delta FROM wan_samples WHERE wan_id = ? AND ts > ?`)
+          .get(wanId, syncedAt) as { delta: number } | undefined;
+        const deltaBytes = Math.max(0, Number(deltaRow?.delta ?? 0));
+        wanDeltaGb = Math.round((deltaBytes / 1e9) * 100) / 100;
+      }
+
+      const estimatedRemainingGb =
+        remainingGb !== null
+          ? Math.round(Math.max(0, remainingGb - wanDeltaGb) * 100) / 100
+          : null;
+
+      const remainingDays =
+        renewalTs !== null
+          ? Math.max(0, Math.ceil((renewalTs - now) / DAY))
+          : raw.remaining_days != null
+            ? Number(raw.remaining_days)
+            : null;
+
+      const item: WanIspQuotaRow = {
+        service_number: String(raw.service_number),
+        fbb_id: String(raw.fbb_id),
+        wan_id: wanId,
+        provider: String(raw.provider ?? 'WE'),
+        subscriber_id: raw.subscriber_id ? String(raw.subscriber_id) : null,
+        account_id: raw.account_id ? String(raw.account_id) : null,
+        pppoe_username: raw.pppoe_username ? String(raw.pppoe_username) : null,
+        owner_name: raw.owner_name ? String(raw.owner_name) : null,
+        plan_name: raw.plan_name ? String(raw.plan_name) : null,
+        plan_speed_mbps: raw.plan_speed_mbps != null ? Number(raw.plan_speed_mbps) : null,
+        status: raw.status ? String(raw.status) : null,
+        total_gb: totalGb,
+        used_gb: usedGb,
+        remaining_gb: remainingGb,
+        estimated_remaining_gb: estimatedRemainingGb,
+        wan_delta_gb_since_sync: wanDeltaGb,
+        extra_gb: raw.extra_gb != null ? Number(raw.extra_gb) : null,
+        balance_egp: raw.balance_egp != null ? Number(raw.balance_egp) : null,
+        renewal_cost_egp: raw.renewal_cost_egp != null ? Number(raw.renewal_cost_egp) : null,
+        cycle_start_ts: raw.cycle_start_ts != null ? Number(raw.cycle_start_ts) : null,
+        renewal_ts: renewalTs,
+        remaining_days: remainingDays,
+        synced_at: syncedAt,
+        last_error: raw.last_error ? String(raw.last_error) : null,
+      };
+      allQuotaLines.push(item);
+      if (wanId !== null) quotaByWan[wanId] = item;
+    }
+  }
+
+  return {
+    dsl_by_wan: dslByWan,
+    quota_by_wan: quotaByWan,
+    all_quota_lines: allQuotaLines,
+  };
+}
