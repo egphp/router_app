@@ -1807,10 +1807,38 @@ export interface WanIspQuotaRow {
   last_error: string | null;
 }
 
+export interface QuotaDrainOverview {
+  config: {
+    enabled: boolean;
+    triggerMaxDays: number;
+    triggerMinGb: number;
+    stopFloorGb: number;
+    excludedMacs: string[];
+    pausedUntilTs: number | null;
+  };
+  state: {
+    active: boolean;
+    targetWanId: number | null;
+    targetWanName: string | null;
+    targetServiceNumber: string | null;
+    activatedAt: number | null;
+    activatedRemainingGb: number | null;
+    activatedRemainingDays: number | null;
+    excludedIpsApplied: string[];
+    drainRangesApplied: Array<{ name: string; startIp: string; endIp: string }>;
+    snapshottedRulesCount: number;
+    lastEvaluatedAt: number | null;
+    lastActionReason: string | null;
+    lastError: string | null;
+  };
+  excluded_devices: Array<{ mac: string; label: string; ip: string | null }>;
+}
+
 export interface WanIspOverview {
   dsl_by_wan: Record<number, WanDslRow>;
   quota_by_wan: Record<number, WanIspQuotaRow>;
   all_quota_lines: WanIspQuotaRow[];
+  quota_drain: QuotaDrainOverview;
 }
 
 export function getWanIspOverview(): WanIspOverview {
@@ -1906,9 +1934,81 @@ export function getWanIspOverview(): WanIspOverview {
     }
   }
 
+  const defaultExcludedMacs = [
+    '3A:CB:5F:7D:4B:A7',
+    '5C:AD:BA:6D:14:3F',
+    '06:CA:45:AB:90:22',
+    '82:F7:EF:DD:76:FA',
+  ];
+  let drainCfg = {
+    enabled: true,
+    triggerMaxDays: 4,
+    triggerMinGb: 200,
+    stopFloorGb: 30,
+    excludedMacs: defaultExcludedMacs,
+    pausedUntilTs: null as number | null,
+  };
+  let drainState = {
+    active: false,
+    targetWanId: null as number | null,
+    targetWanName: null as string | null,
+    targetServiceNumber: null as string | null,
+    activatedAt: null as number | null,
+    activatedRemainingGb: null as number | null,
+    activatedRemainingDays: null as number | null,
+    excludedIpsApplied: [] as string[],
+    drainRangesApplied: [] as Array<{ name: string; startIp: string; endIp: string }>,
+    snapshottedRulesCount: 0,
+    lastEvaluatedAt: null as number | null,
+    lastActionReason: null as string | null,
+    lastError: null as string | null,
+  };
+  if (hasTable(conn, 'kv')) {
+    const cfgRow = conn.prepare(`SELECT value FROM kv WHERE key = 'wan.quota_drain.config'`).get() as { value: string } | undefined;
+    if (cfgRow?.value) {
+      try {
+        const parsed = JSON.parse(cfgRow.value);
+        drainCfg = { ...drainCfg, ...parsed };
+      } catch {}
+    }
+    const stRow = conn.prepare(`SELECT value FROM kv WHERE key = 'wan.quota_drain.state'`).get() as { value: string } | undefined;
+    if (stRow?.value) {
+      try {
+        const parsed = JSON.parse(stRow.value);
+        drainState = {
+          ...drainState,
+          ...parsed,
+          snapshottedRulesCount: Array.isArray(parsed.ruleSnapshot) ? parsed.ruleSnapshot.length : 0,
+        };
+      } catch {}
+    }
+  }
+  const excludedDevices = drainCfg.excludedMacs.map((mac) => {
+    const macUp = String(mac).toUpperCase();
+    const dev = conn
+      .prepare(`
+        SELECT COALESCE(d.custom_label, d.router_remark, d.hostname, d.mac) AS label,
+               COALESCE(r.ip, (SELECT s.ip FROM samples_raw s WHERE s.mac = d.mac ORDER BY s.ts DESC LIMIT 1)) AS ip
+        FROM devices d
+        LEFT JOIN dhcp_reservations r ON r.mac = d.mac
+        WHERE UPPER(d.mac) = ?
+      `)
+      .get(macUp) as { label?: string; ip?: string | null } | undefined;
+    return {
+      mac: macUp,
+      label: dev?.label || macUp,
+      ip: dev?.ip ?? null,
+    };
+  });
+
   return {
     dsl_by_wan: dslByWan,
     quota_by_wan: quotaByWan,
     all_quota_lines: allQuotaLines,
+    quota_drain: {
+      config: drainCfg,
+      state: drainState,
+      excluded_devices: excludedDevices,
+    },
   };
 }

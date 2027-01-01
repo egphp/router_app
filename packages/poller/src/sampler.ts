@@ -33,6 +33,7 @@ import {
 } from './wan-public-ip.js';
 import { pollAllUpstreamDslModems } from './huawei-dsl-client.js';
 import { MyWeQuotaService } from './mywe-quota-client.js';
+import { reconcileQuotaDrain } from './quota-drain-controller.js';
 
 export interface RouterTelemetry {
   ts: number;
@@ -135,19 +136,30 @@ export class Sampler {
         .then(() => this.refreshWanPublicIpsAndSsh())
         .catch((e) => log.warn('traffic-controls/public-ip refresh failed', String(e)));
     }, MIN);
-    // Poll upstream Huawei HG633 VDSL modems on startup (after WAN gateways load) and every 2 minutes
+    // Poll upstream Huawei HG633 VDSL modems on startup (after WAN gateways load) and every 2 minutes,
+    // then immediately reconcile automatic surplus-quota drain routing.
     setTimeout(() => {
-      this.refreshUpstreamDsl().catch((e) => log.warn('initial upstream DSL poll failed', String(e)));
+      this.refreshUpstreamDsl()
+        .then(() => reconcileQuotaDrain(this.db, this.router))
+        .catch((e) => log.warn('initial upstream DSL / quota-drain check failed', String(e)));
     }, 4000);
     this.dslTimer = setInterval(() => {
-      this.refreshUpstreamDsl().catch((e) => log.warn('upstream DSL poll failed', String(e)));
+      this.refreshUpstreamDsl()
+        .then(() => reconcileQuotaDrain(this.db, this.router))
+        .catch((e) => log.warn('upstream DSL / quota-drain check failed', String(e)));
     }, 2 * MIN);
     // Keep persisted My WE session alive and auto-sync quota every 20 minutes (zero daily re-login)
     setTimeout(() => {
-      this.myWeService.backgroundSync(this.db).catch((e) => log.warn('initial My WE background sync failed', String(e)));
+      this.myWeService
+        .backgroundSync(this.db)
+        .then(() => reconcileQuotaDrain(this.db, this.router))
+        .catch((e) => log.warn('initial My WE background sync failed', String(e)));
     }, 12_000);
     this.myWeTimer = setInterval(() => {
-      this.myWeService.backgroundSync(this.db).catch((e) => log.warn('My WE background sync failed', String(e)));
+      this.myWeService
+        .backgroundSync(this.db)
+        .then(() => reconcileQuotaDrain(this.db, this.router))
+        .catch((e) => log.warn('My WE background sync failed', String(e)));
     }, 20 * MIN);
   }
 

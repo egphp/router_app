@@ -24,6 +24,12 @@ import { applyProposedRouterAction } from './ai-action-executor.js';
 import type { QosScheduleRunner } from './qos-scheduler.js';
 import { pollAllUpstreamDslModems } from './huawei-dsl-client.js';
 import { MyWeQuotaService, mapWeLineToWan } from './mywe-quota-client.js';
+import {
+  getQuotaDrainConfig,
+  getQuotaDrainState,
+  reconcileQuotaDrain,
+  setQuotaDrainConfig,
+} from './quota-drain-controller.js';
 
 const MAX_BODY_BYTES = 16 * 1024;
 
@@ -202,7 +208,61 @@ export function startControlServer(
           return;
         }
         const out = mapWeLineToWan(db, serviceNumber, wanId);
+        await reconcileQuotaDrain(db, router).catch((e) => log.debug('post-map quota-drain reconcile skipped', String(e)));
         res.end(JSON.stringify(out));
+        return;
+      }
+      if (req.url === '/quota-drain/reconcile' && req.method === 'POST') {
+        if (!db) {
+          res.statusCode = 503;
+          res.end(JSON.stringify({ ok: false, error: 'Database handle unavailable' }));
+          return;
+        }
+        const out = await reconcileQuotaDrain(db, router);
+        if (sampler) {
+          await sampler.refreshTrafficControls().catch(() => {});
+        }
+        res.end(JSON.stringify({ ok: true, ...out }));
+        return;
+      }
+      if (req.url === '/quota-drain/config' && req.method === 'POST') {
+        if (!db) {
+          res.statusCode = 503;
+          res.end(JSON.stringify({ ok: false, error: 'Database handle unavailable' }));
+          return;
+        }
+        const body = await readJson(req);
+        const updated = setQuotaDrainConfig(db, {
+          enabled: body.enabled !== undefined ? Boolean(body.enabled) : undefined,
+          triggerMaxDays: body.triggerMaxDays !== undefined ? Number(body.triggerMaxDays) : undefined,
+          triggerMinGb: body.triggerMinGb !== undefined ? Number(body.triggerMinGb) : undefined,
+          stopFloorGb: body.stopFloorGb !== undefined ? Number(body.stopFloorGb) : undefined,
+          excludedMacs: Array.isArray(body.excludedMacs) ? (body.excludedMacs as string[]) : undefined,
+          pausedUntilTs: body.pausedUntilTs !== undefined ? (body.pausedUntilTs === null ? null : Number(body.pausedUntilTs)) : undefined,
+        });
+        const out = await reconcileQuotaDrain(db, router);
+        if (sampler) {
+          await sampler.refreshTrafficControls().catch(() => {});
+        }
+        res.end(JSON.stringify({ ok: true, config: updated, state: out.state, decision: out.decision }));
+        return;
+      }
+      if (req.url === '/quota-drain/restore' && req.method === 'POST') {
+        if (!db) {
+          res.statusCode = 503;
+          res.end(JSON.stringify({ ok: false, error: 'Database handle unavailable' }));
+          return;
+        }
+        const body = await readJson(req);
+        const disableAuto = body.disable !== false;
+        if (disableAuto) {
+          setQuotaDrainConfig(db, { enabled: false });
+        }
+        const out = await reconcileQuotaDrain(db, router, { forceRestore: true });
+        if (sampler) {
+          await sampler.refreshTrafficControls().catch(() => {});
+        }
+        res.end(JSON.stringify({ ok: true, config: getQuotaDrainConfig(db), state: getQuotaDrainState(db), decision: out.decision }));
         return;
       }
       if (req.url === '/ssh-access' && req.method === 'POST') {

@@ -19,9 +19,11 @@ import {
   Lock,
   Radio,
   RefreshCw,
+  RotateCcw,
   Settings2,
   ShieldCheck,
   Terminal,
+  Zap,
 } from 'lucide-react';
 import { fetcher } from '../lib/fetcher';
 import { formatBps, formatDuration, timeAgo } from '../lib/format';
@@ -73,11 +75,39 @@ interface WanQuotaInfo {
   last_error: string | null;
 }
 
+interface QuotaDrainInfo {
+  config: {
+    enabled: boolean;
+    triggerMaxDays: number;
+    triggerMinGb: number;
+    stopFloorGb: number;
+    excludedMacs: string[];
+    pausedUntilTs: number | null;
+  };
+  state: {
+    active: boolean;
+    targetWanId: number | null;
+    targetWanName: string | null;
+    targetServiceNumber: string | null;
+    activatedAt: number | null;
+    activatedRemainingGb: number | null;
+    activatedRemainingDays: number | null;
+    excludedIpsApplied: string[];
+    drainRangesApplied: Array<{ name: string; startIp: string; endIp: string }>;
+    snapshottedRulesCount: number;
+    lastEvaluatedAt: number | null;
+    lastActionReason: string | null;
+    lastError: string | null;
+  };
+  excluded_devices: Array<{ mac: string; label: string; ip: string | null }>;
+}
+
 interface WanIspOverviewResponse {
   ok: boolean;
   dsl_by_wan: Record<string, WanDslInfo>;
   quota_by_wan: Record<string, WanQuotaInfo>;
   all_quota_lines: WanQuotaInfo[];
+  quota_drain?: QuotaDrainInfo;
 }
 
 interface NetworkControlSummaryResponse {
@@ -152,6 +182,11 @@ export function WanQosOverview() {
   const [captchaCode, setCaptchaCode] = useState('');
   const [submittingCaptcha, setSubmittingCaptcha] = useState(false);
   const [mappingBusy, setMappingBusy] = useState<string | null>(null);
+  const [drainBusy, setDrainBusy] = useState(false);
+  const [editingDrain, setEditingDrain] = useState(false);
+  const [drainDays, setDrainDays] = useState('4');
+  const [drainMinGb, setDrainMinGb] = useState('200');
+  const [drainFloorGb, setDrainFloorGb] = useState('30');
 
   const [editingGuard, setEditingGuard] = useState(false);
   const [guardEnabled, setGuardEnabled] = useState(true);
@@ -318,6 +353,54 @@ export function WanQosOverview() {
       await mutateIsp();
     } finally {
       setMappingBusy(null);
+    }
+  };
+
+  const toggleQuotaDrain = async (enable: boolean) => {
+    if (drainBusy) return;
+    setDrainBusy(true);
+    try {
+      await fetch('/api/wan-isp', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(
+          enable
+            ? { action: 'quota_drain_config', enabled: true, pausedUntilTs: null }
+            : { action: 'quota_drain_restore', disable: true },
+        ),
+      });
+      await Promise.all([mutateIsp(), mutate()]);
+    } finally {
+      setDrainBusy(false);
+    }
+  };
+
+  const openDrainEditor = () => {
+    const c = ispData?.quota_drain?.config;
+    setDrainDays(String(c?.triggerMaxDays ?? 4));
+    setDrainMinGb(String(c?.triggerMinGb ?? 200));
+    setDrainFloorGb(String(c?.stopFloorGb ?? 30));
+    setEditingDrain((v) => !v);
+  };
+
+  const saveDrainThresholds = async () => {
+    if (drainBusy) return;
+    setDrainBusy(true);
+    try {
+      await fetch('/api/wan-isp', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'quota_drain_config',
+          triggerMaxDays: Number(drainDays) || 4,
+          triggerMinGb: Number(drainMinGb) || 200,
+          stopFloorGb: Number(drainFloorGb) || 30,
+        }),
+      });
+      await Promise.all([mutateIsp(), mutate()]);
+      setEditingDrain(false);
+    } finally {
+      setDrainBusy(false);
     }
   };
 
@@ -922,6 +1005,140 @@ export function WanQosOverview() {
               </button>
             </div>
           </div>
+
+          {/* Automatic Surplus-Quota Drain Routing Status */}
+          {ispData?.quota_drain && (
+            <div className="pt-1.5 border-t border-[var(--border)]/60 space-y-1.5 text-xs">
+              <div className="flex items-center justify-between gap-2 flex-wrap">
+                <span
+                  className="inline-flex items-center gap-1.5 font-semibold"
+                  style={{
+                    color: ispData.quota_drain.state.active
+                      ? 'var(--sun)'
+                      : ispData.quota_drain.config.enabled
+                        ? 'var(--mint)'
+                        : 'var(--text-3)',
+                  }}
+                >
+                  <Zap size={12} className="shrink-0" />
+                  <span>
+                    {ispData.quota_drain.state.active
+                      ? `تصفية كوتا ${ispData.quota_drain.state.targetWanName} نشطة`
+                      : ispData.quota_drain.config.enabled
+                        ? 'التحويل التلقائي للكوتا: مفعل'
+                        : 'التحويل التلقائي للكوتا: متوقف'}
+                  </span>
+                </span>
+                <div className="inline-flex items-center gap-1">
+                  <button
+                    type="button"
+                    onClick={openDrainEditor}
+                    className="btn-ghost !px-2 !py-0.5 !text-[10px]"
+                  >
+                    الشروط
+                  </button>
+                  <button
+                    type="button"
+                    disabled={drainBusy}
+                    onClick={() => toggleQuotaDrain(!ispData.quota_drain!.config.enabled)}
+                    className="btn-ghost !px-2 !py-0.5 !text-[10px] inline-flex items-center gap-1"
+                    style={{
+                      color: ispData.quota_drain.state.active
+                        ? 'var(--coral)'
+                        : ispData.quota_drain.config.enabled
+                          ? 'var(--text-2)'
+                          : 'var(--mint)',
+                    }}
+                  >
+                    {drainBusy ? (
+                      <Loader2 size={10} className="animate-spin" />
+                    ) : ispData.quota_drain.state.active ? (
+                      <RotateCcw size={10} />
+                    ) : (
+                      <Zap size={10} />
+                    )}
+                    <span>
+                      {ispData.quota_drain.state.active
+                        ? 'استرجاع الطبيعي'
+                        : ispData.quota_drain.config.enabled
+                          ? 'إيقاف'
+                          : 'تفعيل'}
+                    </span>
+                  </button>
+                </div>
+              </div>
+
+              <div className="text-[11px] leading-relaxed" style={{ color: 'var(--text-3)' }}>
+                الشرط: ≤ <bdi dir="ltr" className="font-mono">{ispData.quota_drain.config.triggerMaxDays}</bdi> أيام و ≥{' '}
+                <bdi dir="ltr" className="font-mono">{ispData.quota_drain.config.triggerMinGb} GB</bdi> · أمان الإيقاف{' '}
+                <bdi dir="ltr" className="font-mono">{ispData.quota_drain.config.stopFloorGb} GB</bdi> أو عند التجديد.
+              </div>
+
+              {ispData.quota_drain.state.active && (
+                <div
+                  className="rounded-lg px-2.5 py-1.5 text-[11px] leading-relaxed"
+                  style={{ background: 'rgba(245,185,66,0.12)', color: 'var(--sun)' }}
+                >
+                  كل أجهزة البيت محوّلة مؤقتاً على{' '}
+                  <bdi dir="ltr" className="font-mono font-semibold">{ispData.quota_drain.state.targetWanName}</bdi>{' '}
+                  لعدم ضياع الكوتا — ويفضل على الخطين (الدمج):{' '}
+                  {ispData.quota_drain.excluded_devices.map((d, idx) => (
+                    <span key={d.mac}>
+                      {idx > 0 ? ' · ' : ''}
+                      <bdi dir="ltr" className="font-mono">{d.label}</bdi>
+                    </span>
+                  ))}
+                  .
+                </div>
+              )}
+
+              {editingDrain && (
+                <div className="flex items-center gap-2 flex-wrap pt-1" dir="ltr">
+                  <label className="inline-flex items-center gap-1 text-[11px]">
+                    <span style={{ color: 'var(--text-3)' }}>Days≤</span>
+                    <input
+                      type="number"
+                      min={1}
+                      max={15}
+                      value={drainDays}
+                      onChange={(e) => setDrainDays(e.target.value)}
+                      className="input-aurora !py-0.5 !px-2 w-14 font-mono text-xs"
+                    />
+                  </label>
+                  <label className="inline-flex items-center gap-1 text-[11px]">
+                    <span style={{ color: 'var(--text-3)' }}>Min GB≥</span>
+                    <input
+                      type="number"
+                      min={20}
+                      max={2000}
+                      value={drainMinGb}
+                      onChange={(e) => setDrainMinGb(e.target.value)}
+                      className="input-aurora !py-0.5 !px-2 w-16 font-mono text-xs"
+                    />
+                  </label>
+                  <label className="inline-flex items-center gap-1 text-[11px]">
+                    <span style={{ color: 'var(--text-3)' }}>Stop GB≤</span>
+                    <input
+                      type="number"
+                      min={0}
+                      max={500}
+                      value={drainFloorGb}
+                      onChange={(e) => setDrainFloorGb(e.target.value)}
+                      className="input-aurora !py-0.5 !px-2 w-14 font-mono text-xs"
+                    />
+                  </label>
+                  <button
+                    type="button"
+                    disabled={drainBusy}
+                    onClick={saveDrainThresholds}
+                    className="btn-primary !py-0.5 !px-2.5 text-[11px]"
+                  >
+                    حفظ
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
         </div>
       </div>
 

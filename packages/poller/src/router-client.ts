@@ -954,6 +954,208 @@ export class RouterClient {
   }
 
   /**
+   * Apply temporary Surplus-Quota Drain routing on Tenda W30E:
+   * 1. Snapshots all existing non-SSH, non-drain WAN rules whose WAN != targetWan (or preserves existingSnapshot).
+   * 2. Temporarily edits those user rules to point to `targetWanName` (keeping their IDs & IP groups intact).
+   * 3. Replaces any stale `quota_drain_*` rules/groups with the exact contiguous `ranges` covering all LAN hosts
+   *    EXCEPT excluded owner devices and `ssh_wan*` VIPs (`.241..248`).
+   */
+  async applyQuotaDrainRoutes(opts: {
+    targetWanName: string;
+    ranges: Array<{ name: string; startIp: string; endIp: string }>;
+    existingSnapshot?: Array<{ id: number; ipGroupName: string; wanRouteRuleEn: boolean; wanRouteRuleWAN: string }>;
+  }): Promise<{
+    ok: boolean;
+    error?: string;
+    ruleSnapshot: Array<{ id: number; ipGroupName: string; wanRouteRuleEn: boolean; wanRouteRuleWAN: string }>;
+  }> {
+    return this.enqueueMutation(async () => {
+      const targetWan = opts.targetWanName.trim().toUpperCase();
+      const current = await this.call<{
+        getWanRoutePolicy?: { wanRoutePolicyType?: string };
+        getWanRouteRules?: RawRouterWanRule[];
+        getIPGroupList?: RawRouterIpGroup[];
+      }>(
+        ['getWanRoutePolicy', 'getWanRouteRules', 'getIPGroupList'],
+        { getWanRoutePolicy: '', getWanRouteRules: '', getIPGroupList: '' },
+      );
+
+      if (String(current.getWanRoutePolicy?.wanRoutePolicyType ?? '') !== 'custom') {
+        await this.call(['setWanRoutePolicy'], {
+          setWanRoutePolicy: { wanRoutePolicyType: 'custom' },
+        });
+      }
+
+      const rules = Array.isArray(current.getWanRouteRules) ? current.getWanRouteRules : [];
+      const groups = Array.isArray(current.getIPGroupList) ? current.getIPGroupList : [];
+
+      const isProtectedInfra = (name: string) => {
+        const low = name.trim().toLowerCase();
+        return low.startsWith('ssh_wan') || low.startsWith('quota_drain_');
+      };
+
+      // Build or preserve snapshot of user-pinned rules not on targetWan
+      const snapshotMap = new Map<string, { id: number; ipGroupName: string; wanRouteRuleEn: boolean; wanRouteRuleWAN: string }>();
+      for (const s of opts.existingSnapshot ?? []) {
+        snapshotMap.set(s.ipGroupName, s);
+      }
+      for (const r of rules) {
+        const gName = String(r.IPGroupName ?? '').trim();
+        if (!gName || isProtectedInfra(gName)) continue;
+        const rWan = String(r.wanRouteRuleWAN ?? '').trim().toUpperCase();
+        if (rWan !== targetWan && Boolean(r.wanRouteRuleEn)) {
+          if (!snapshotMap.has(gName)) {
+            snapshotMap.set(gName, {
+              id: Number(r.ID),
+              ipGroupName: gName,
+              wanRouteRuleEn: Boolean(r.wanRouteRuleEn),
+              wanRouteRuleWAN: rWan,
+            });
+          }
+          // Temporarily shift this user-pinned rule onto targetWan
+          await this.call(['setWanRouteRules'], {
+            setWanRouteRules: {
+              type: 'edit',
+              data: {
+                ID: Number(r.ID),
+                wanRouteRuleEn: true,
+                IPGroupName: gName,
+                wanRouteRuleWAN: targetWan,
+              },
+            },
+          });
+        }
+      }
+
+      // Delete any existing `quota_drain_*` rules first so their IP groups can be cleanly updated/rebuilt
+      const oldDrainRuleIds = rules
+        .filter((r) => String(r.IPGroupName ?? '').trim().toLowerCase().startsWith('quota_drain_'))
+        .map((r) => Number(r.ID));
+      if (oldDrainRuleIds.length > 0) {
+        await this.call(['setWanRouteRules'], {
+          setWanRouteRules: { type: 'delete', data: oldDrainRuleIds },
+        });
+      }
+
+      // Refresh IP groups and remove stale `quota_drain_*` groups
+      const grpRefreshed = await this.call<{ getIPGroupList?: RawRouterIpGroup[] }>(['getIPGroupList'], { getIPGroupList: '' });
+      const oldDrainGroupIds = (grpRefreshed.getIPGroupList ?? [])
+        .filter((g) => String(g.IPGroupName ?? '').trim().toLowerCase().startsWith('quota_drain_') && Number(g.IPGroupRefer ?? 0) === 0)
+        .map((g) => Number(g.ID));
+      if (oldDrainGroupIds.length > 0) {
+        await this.call(['setIPGroupList'], {
+          setIPGroupList: { type: 'delete', data: oldDrainGroupIds },
+        });
+      }
+
+      // Create fresh contiguous `quota_drain_*` IP groups and rules pointing to targetWan
+      for (const slice of opts.ranges) {
+        const addGrp = await this.call<{ setIPGroupList?: number }>(['setIPGroupList'], {
+          setIPGroupList: {
+            type: 'add',
+            data: {
+              IPGroupName: slice.name,
+              IPGroupStartIP: slice.startIp,
+              IPGroupEndIP: slice.endIp,
+            },
+          },
+        });
+        if (addGrp.setIPGroupList !== undefined && Number(addGrp.setIPGroupList) !== 0) {
+          return {
+            ok: false,
+            error: `Router rejected adding drain IP group ${slice.name} (${slice.startIp}-${slice.endIp}): code ${addGrp.setIPGroupList}`,
+            ruleSnapshot: [...snapshotMap.values()],
+          };
+        }
+
+        const addRule = await this.call<{ setWanRouteRules?: number }>(['setWanRouteRules'], {
+          setWanRouteRules: {
+            type: 'add',
+            data: {
+              wanRouteRuleEn: true,
+              IPGroupName: slice.name,
+              wanRouteRuleWAN: targetWan,
+            },
+          },
+        });
+        if (addRule.setWanRouteRules !== undefined && Number(addRule.setWanRouteRules) !== 0) {
+          return {
+            ok: false,
+            error: `Router rejected adding drain WAN rule ${slice.name} -> ${targetWan}: code ${addRule.setWanRouteRules}`,
+            ruleSnapshot: [...snapshotMap.values()],
+          };
+        }
+      }
+
+      return { ok: true, ruleSnapshot: [...snapshotMap.values()] };
+    });
+  }
+
+  /**
+   * Restore normal Multi-WAN routing after Surplus-Quota Drain finishes:
+   * 1. Deletes all `quota_drain_*` rules and IP groups.
+   * 2. Restores every snapshotted user rule back to its exact original WAN and enabled flag.
+   * Never touches `ssh_wan*` or unrelated user rules.
+   */
+  async restoreQuotaDrainRoutes(opts: {
+    ruleSnapshot: Array<{ id: number; ipGroupName: string; wanRouteRuleEn: boolean; wanRouteRuleWAN: string }>;
+  }): Promise<{ ok: boolean; error?: string; deletedDrainRules: number; restoredRules: number }> {
+    return this.enqueueMutation(async () => {
+      const current = await this.call<{
+        getWanRouteRules?: RawRouterWanRule[];
+        getIPGroupList?: RawRouterIpGroup[];
+      }>(
+        ['getWanRouteRules', 'getIPGroupList'],
+        { getWanRouteRules: '', getIPGroupList: '' },
+      );
+
+      const rules = Array.isArray(current.getWanRouteRules) ? current.getWanRouteRules : [];
+      const drainRuleIds = rules
+        .filter((r) => String(r.IPGroupName ?? '').trim().toLowerCase().startsWith('quota_drain_'))
+        .map((r) => Number(r.ID));
+      if (drainRuleIds.length > 0) {
+        await this.call(['setWanRouteRules'], {
+          setWanRouteRules: { type: 'delete', data: drainRuleIds },
+        });
+      }
+
+      const grpRefreshed = await this.call<{ getIPGroupList?: RawRouterIpGroup[] }>(['getIPGroupList'], { getIPGroupList: '' });
+      const drainGroupIds = (grpRefreshed.getIPGroupList ?? [])
+        .filter((g) => String(g.IPGroupName ?? '').trim().toLowerCase().startsWith('quota_drain_') && Number(g.IPGroupRefer ?? 0) === 0)
+        .map((g) => Number(g.ID));
+      if (drainGroupIds.length > 0) {
+        await this.call(['setIPGroupList'], {
+          setIPGroupList: { type: 'delete', data: drainGroupIds },
+        });
+      }
+
+      let restoredRules = 0;
+      for (const snap of opts.ruleSnapshot ?? []) {
+        const liveRule = rules.find(
+          (r) => String(r.IPGroupName ?? '').trim() === snap.ipGroupName || Number(r.ID) === Number(snap.id),
+        );
+        if (!liveRule) continue;
+        const editResp = await this.call<{ setWanRouteRules?: number }>(['setWanRouteRules'], {
+          setWanRouteRules: {
+            type: 'edit',
+            data: {
+              ID: Number(liveRule.ID),
+              wanRouteRuleEn: snap.wanRouteRuleEn,
+              IPGroupName: snap.ipGroupName,
+              wanRouteRuleWAN: snap.wanRouteRuleWAN,
+            },
+          },
+        });
+        if (editResp.setWanRouteRules === undefined || Number(editResp.setWanRouteRules) === 0) {
+          restoredRules++;
+        }
+      }
+
+      return { ok: true, deletedDrainRules: drainRuleIds.length, restoredRules };
+    });
+  }
+
+  /**
    * Ensure `/32` host static routes exist on the Tenda W30E so dedicated public-IP
    * echo endpoints always egress via each active WAN (`WAN1`, `WAN2`, `WAN3`, `WAN4`, ...) independently.
    * Idempotent: makes zero `setStaticRoute` calls when routes already match.

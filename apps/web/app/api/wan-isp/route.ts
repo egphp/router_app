@@ -81,6 +81,46 @@ export async function POST(req: Request) {
       return NextResponse.json({ ...data, ...getWanIspOverview() }, { status: r.ok ? 200 : 400 });
     }
 
+    if (action === 'quota_drain_config') {
+      const r = await fetch(`${getControlBase()}/quota-drain/config`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          enabled: body.enabled,
+          triggerMaxDays: body.triggerMaxDays,
+          triggerMinGb: body.triggerMinGb,
+          stopFloorGb: body.stopFloorGb,
+          excludedMacs: body.excludedMacs,
+          pausedUntilTs: body.pausedUntilTs,
+        }),
+        signal: AbortSignal.timeout(15_000),
+      });
+      const data = await r.json().catch(() => ({ ok: false, error: 'Poller error' }));
+      return NextResponse.json({ ...data, ...getWanIspOverview() }, { status: r.ok ? 200 : 502 });
+    }
+
+    if (action === 'quota_drain_restore') {
+      const r = await fetch(`${getControlBase()}/quota-drain/restore`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ disable: body.disable !== false }),
+        signal: AbortSignal.timeout(15_000),
+      });
+      const data = await r.json().catch(() => ({ ok: false, error: 'Poller error' }));
+      return NextResponse.json({ ...data, ...getWanIspOverview() }, { status: r.ok ? 200 : 502 });
+    }
+
+    if (action === 'quota_drain_reconcile') {
+      const r = await fetch(`${getControlBase()}/quota-drain/reconcile`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: '{}',
+        signal: AbortSignal.timeout(15_000),
+      });
+      const data = await r.json().catch(() => ({ ok: false, error: 'Poller error' }));
+      return NextResponse.json({ ...data, ...getWanIspOverview() }, { status: r.ok ? 200 : 502 });
+    }
+
     return NextResponse.json({ ok: false, error: 'Unknown action' }, { status: 400 });
   } catch (e) {
     return NextResponse.json(
