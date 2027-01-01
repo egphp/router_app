@@ -1,10 +1,12 @@
 # Agent Startup
 
-This repo uses Obsidian as the central project brain.
+This repo uses Obsidian as the central project brain and ships its project maintenance skill at `.claude/skills/tenda-router-monitor-maintenance/SKILL.md`.
+Live Mac runtime & checkout path: `/Users/michaeltawfik/services/tenda_traffic` (`main` → `git@github.com:egphp/router_app.git`). Always stage changes with explicit `git add <file>` (never `git add -A`).
 
 Before changing traffic accounting, live speed, rollups, dashboard labels,
-security alerts, remote auth/push, map/device behavior, PPETO update delivery,
-or data rewrites, read these Obsidian notes first:
+security alerts, remote auth/push, map/device behavior, Multi-WAN/QoS,
+Huawei HG633 VDSL polling, My WE quota sync, Surplus-Quota Drain Routing,
+PPETO update delivery, or data rewrites, read the skill and these Obsidian notes first:
 
 1. `TendaTraffic/🏠 HOME.md`
 2. `TendaTraffic/Project/Memory Brain.md`
