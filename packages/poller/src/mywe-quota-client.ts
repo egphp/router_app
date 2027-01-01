@@ -72,6 +72,7 @@ interface PersistedWeSession {
 }
 
 const CHALLENGE_TTL_MS = 3 * 60 * 1000;
+const MYWE_BG_MIN_INTERVAL_MS = 20 * 60 * 1000;
 const CAPTCHA_BG_COOLDOWN_MS = 60 * 60 * 1000; // Don't spam GenerateCaptcha in background if WE requested human verification
 
 function defaultSessionJsonPath(): string {
@@ -461,6 +462,15 @@ export class MyWeQuotaService {
   async backgroundSync(db: Database.Database): Promise<void> {
     const now = Date.now();
     if (now < this.blockedUntilTs || now < this.backgroundCaptchaBackoffUntilTs) return;
+    // Enforce strict 20-minute minimum interval against My WE even across poller restarts
+    try {
+      const row = db
+        .prepare(`SELECT MIN(synced_at) AS oldest_sync, COUNT(*) AS cnt FROM wan_isp_quota WHERE wan_id IS NOT NULL`)
+        .get() as { oldest_sync: number | null; cnt: number } | undefined;
+      if (row && row.cnt > 0 && row.oldest_sync && now - Number(row.oldest_sync) < MYWE_BG_MIN_INTERVAL_MS) {
+        return;
+      }
+    } catch {}
     const res = await this.sync(db, { interactive: false });
     if (res.ok && res.status === 'captcha_required') {
       this.backgroundCaptchaBackoffUntilTs = Date.now() + CAPTCHA_BG_COOLDOWN_MS;
