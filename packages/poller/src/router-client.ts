@@ -953,6 +953,42 @@ export class RouterClient {
     });
   }
 
+  /** Verify the live router currently has all desired `quota_drain_*` IP groups & enabled rules on targetWanName. */
+  async hasExactQuotaDrainRoutes(
+    targetWanName: string,
+    ranges: Array<{ name: string; startIp: string; endIp: string }>,
+  ): Promise<boolean> {
+    const targetWan = targetWanName.trim().toUpperCase();
+    const current = await this.call<{
+      getWanRouteRules?: RawRouterWanRule[];
+      getIPGroupList?: RawRouterIpGroup[];
+    }>(
+      ['getWanRouteRules', 'getIPGroupList'],
+      { getWanRouteRules: '', getIPGroupList: '' },
+    );
+    const rules = Array.isArray(current.getWanRouteRules) ? current.getWanRouteRules : [];
+    const groups = Array.isArray(current.getIPGroupList) ? current.getIPGroupList : [];
+    const liveDrainRules = rules.filter((r) => String(r.IPGroupName ?? '').trim().toLowerCase().startsWith('quota_drain_'));
+    if (liveDrainRules.length !== ranges.length) return false;
+    for (const slice of ranges) {
+      const grp = groups.find(
+        (g) =>
+          String(g.IPGroupName ?? '').trim() === slice.name &&
+          String(g.IPGroupStartIP ?? '').trim() === slice.startIp &&
+          String(g.IPGroupEndIP ?? '').trim() === slice.endIp,
+      );
+      if (!grp) return false;
+      const rule = liveDrainRules.find(
+        (r) =>
+          String(r.IPGroupName ?? '').trim() === slice.name &&
+          Boolean(r.wanRouteRuleEn) &&
+          String(r.wanRouteRuleWAN ?? '').trim().toUpperCase() === targetWan,
+      );
+      if (!rule) return false;
+    }
+    return true;
+  }
+
   /** Read non-SSH, non-drain user WAN rules whose WAN differs from targetWan for write-ahead snapshot. */
   async snapshotUserWanRulesForDrain(targetWanName: string): Promise<
     Array<{ id: number; ipGroupName: string; wanRouteRuleEn: boolean; wanRouteRuleWAN: string }>
@@ -1055,66 +1091,120 @@ export class RouterClient {
         }
       }
 
-      // Delete any existing `quota_drain_*` rules first so their IP groups can be cleanly updated/rebuilt
-      const oldDrainRuleIds = rules
-        .filter((r) => String(r.IPGroupName ?? '').trim().toLowerCase().startsWith('quota_drain_'))
-        .map((r) => Number(r.ID));
-      if (oldDrainRuleIds.length > 0) {
-        await this.call(['setWanRouteRules'], {
-          setWanRouteRules: { type: 'delete', data: oldDrainRuleIds },
+      const pace = (ms = 400) => new Promise((r) => setTimeout(r, ms));
+      const callWithRetry = async <T = any>(modules: string[], body: Record<string, unknown>): Promise<T> => {
+        try {
+          return await this.call<T>(modules, body);
+        } catch (err) {
+          log.warn('router: transient mutation error, retrying once after 600ms', { modules, error: String(err) });
+          await pace(600);
+          return await this.call<T>(modules, body);
+        }
+      };
+
+      // Idempotently ensure every desired `quota_drain_*` IP group + enabled rule exists on targetWan,
+      // and delete only stale/mismatched `quota_drain_*` entries so router reload churn stays minimal.
+      const desiredByName = new Map(opts.ranges.map((s) => [s.name, s]));
+      const staleRuleIds: number[] = [];
+      for (const r of rules) {
+        const gName = String(r.IPGroupName ?? '').trim();
+        if (!gName.toLowerCase().startsWith('quota_drain_')) continue;
+        const want = desiredByName.get(gName);
+        const grp = groups.find((g) => String(g.IPGroupName ?? '').trim() === gName);
+        const grpMatches =
+          Boolean(want && grp) &&
+          String(grp!.IPGroupStartIP ?? '').trim() === want!.startIp &&
+          String(grp!.IPGroupEndIP ?? '').trim() === want!.endIp;
+        const ruleMatches =
+          grpMatches &&
+          Boolean(r.wanRouteRuleEn) &&
+          String(r.wanRouteRuleWAN ?? '').trim().toUpperCase() === targetWan;
+        if (!ruleMatches) {
+          staleRuleIds.push(Number(r.ID));
+        }
+      }
+      if (staleRuleIds.length > 0) {
+        await callWithRetry(['setWanRouteRules'], {
+          setWanRouteRules: { type: 'delete', data: staleRuleIds },
         });
+        await pace(450);
       }
 
-      // Refresh IP groups and remove stale `quota_drain_*` groups
-      const grpRefreshed = await this.call<{ getIPGroupList?: RawRouterIpGroup[] }>(['getIPGroupList'], { getIPGroupList: '' });
-      const oldDrainGroupIds = (grpRefreshed.getIPGroupList ?? [])
-        .filter((g) => String(g.IPGroupName ?? '').trim().toLowerCase().startsWith('quota_drain_') && Number(g.IPGroupRefer ?? 0) === 0)
+      const grpRefreshed = await callWithRetry<{ getIPGroupList?: RawRouterIpGroup[]; getWanRouteRules?: RawRouterWanRule[] }>(
+        ['getIPGroupList', 'getWanRouteRules'],
+        { getIPGroupList: '', getWanRouteRules: '' },
+      );
+      const liveGroups = grpRefreshed.getIPGroupList ?? [];
+      const liveRules = grpRefreshed.getWanRouteRules ?? [];
+
+      const staleGroupIds = liveGroups
+        .filter((g) => {
+          const gName = String(g.IPGroupName ?? '').trim();
+          if (!gName.toLowerCase().startsWith('quota_drain_') || Number(g.IPGroupRefer ?? 0) !== 0) return false;
+          const want = desiredByName.get(gName);
+          return !want || String(g.IPGroupStartIP ?? '').trim() !== want.startIp || String(g.IPGroupEndIP ?? '').trim() !== want.endIp;
+        })
         .map((g) => Number(g.ID));
-      if (oldDrainGroupIds.length > 0) {
-        await this.call(['setIPGroupList'], {
-          setIPGroupList: { type: 'delete', data: oldDrainGroupIds },
+      if (staleGroupIds.length > 0) {
+        await callWithRetry(['setIPGroupList'], {
+          setIPGroupList: { type: 'delete', data: staleGroupIds },
         });
+        await pace(300);
       }
 
-      const pace = () => new Promise((r) => setTimeout(r, 120));
-      // Create fresh contiguous `quota_drain_*` IP groups and rules pointing to targetWan
       for (const slice of opts.ranges) {
-        await pace();
-        const addGrp = await this.call<{ setIPGroupList?: number }>(['setIPGroupList'], {
-          setIPGroupList: {
-            type: 'add',
-            data: {
-              IPGroupName: slice.name,
-              IPGroupStartIP: slice.startIp,
-              IPGroupEndIP: slice.endIp,
+        const hasGroup = liveGroups.some(
+          (g) =>
+            String(g.IPGroupName ?? '').trim() === slice.name &&
+            String(g.IPGroupStartIP ?? '').trim() === slice.startIp &&
+            String(g.IPGroupEndIP ?? '').trim() === slice.endIp,
+        );
+        if (!hasGroup) {
+          const addGrp = await callWithRetry<{ setIPGroupList?: number }>(['setIPGroupList'], {
+            setIPGroupList: {
+              type: 'add',
+              data: {
+                IPGroupName: slice.name,
+                IPGroupStartIP: slice.startIp,
+                IPGroupEndIP: slice.endIp,
+              },
             },
-          },
-        });
-        if (addGrp.setIPGroupList !== undefined && Number(addGrp.setIPGroupList) !== 0) {
-          return {
-            ok: false,
-            error: `Router rejected adding drain IP group ${slice.name} (${slice.startIp}-${slice.endIp}): code ${addGrp.setIPGroupList}`,
-            ruleSnapshot: [...snapshotMap.values()],
-          };
+          });
+          if (addGrp.setIPGroupList !== undefined && Number(addGrp.setIPGroupList) !== 0) {
+            return {
+              ok: false,
+              error: `Router rejected adding drain IP group ${slice.name} (${slice.startIp}-${slice.endIp}): code ${addGrp.setIPGroupList}`,
+              ruleSnapshot: [...snapshotMap.values()],
+            };
+          }
+          await pace(300);
         }
 
-        await pace();
-        const addRule = await this.call<{ setWanRouteRules?: number }>(['setWanRouteRules'], {
-          setWanRouteRules: {
-            type: 'add',
-            data: {
-              wanRouteRuleEn: true,
-              IPGroupName: slice.name,
-              wanRouteRuleWAN: targetWan,
+        const hasRule = liveRules.some(
+          (r) =>
+            String(r.IPGroupName ?? '').trim() === slice.name &&
+            Boolean(r.wanRouteRuleEn) &&
+            String(r.wanRouteRuleWAN ?? '').trim().toUpperCase() === targetWan,
+        );
+        if (!hasRule) {
+          const addRule = await callWithRetry<{ setWanRouteRules?: number }>(['setWanRouteRules'], {
+            setWanRouteRules: {
+              type: 'add',
+              data: {
+                wanRouteRuleEn: true,
+                IPGroupName: slice.name,
+                wanRouteRuleWAN: targetWan,
+              },
             },
-          },
-        });
-        if (addRule.setWanRouteRules !== undefined && Number(addRule.setWanRouteRules) !== 0) {
-          return {
-            ok: false,
-            error: `Router rejected adding drain WAN rule ${slice.name} -> ${targetWan}: code ${addRule.setWanRouteRules}`,
-            ruleSnapshot: [...snapshotMap.values()],
-          };
+          });
+          if (addRule.setWanRouteRules !== undefined && Number(addRule.setWanRouteRules) !== 0) {
+            return {
+              ok: false,
+              error: `Router rejected adding drain WAN rule ${slice.name} -> ${targetWan}: code ${addRule.setWanRouteRules}`,
+              ruleSnapshot: [...snapshotMap.values()],
+            };
+          }
+          await pace(450);
         }
       }
 

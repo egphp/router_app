@@ -438,13 +438,14 @@ export async function reconcileQuotaDrain(
     const excludedIps = resolveExcludedOwnerIps(db, cfg);
     const desiredRanges = computeDrainIpRanges(subnetPrefix, excludedIps, 2, 240);
 
-    // Check if already applied with identical target & ranges (zero unnecessary router writes!)
-    const sameRanges =
+    // Verify ACTUAL live router rules (self-heals automatically if router rebooted or a rule was dropped!)
+    const liveMatches =
       state.active &&
       state.targetWanId === target.wanId &&
-      JSON.stringify(state.drainRangesApplied) === JSON.stringify(desiredRanges);
+      JSON.stringify(state.drainRangesApplied) === JSON.stringify(desiredRanges) &&
+      (await router.hasExactQuotaDrainRoutes(target.wanName, desiredRanges));
 
-    if (!sameRanges) {
+    if (!liveMatches) {
       // Write-ahead snapshot: read current pre-drain user rules from router and persist BEFORE mutating
       // so a transient socket drop mid-apply can NEVER lose the restore snapshot!
       let preSnapshot = state.ruleSnapshot;
