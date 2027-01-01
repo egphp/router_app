@@ -805,9 +805,13 @@ export class MyWeQuotaService {
     const records: MyWeLineQuotaRecord[] = [];
     let configDirty = false;
 
-    // Discover any FMC / WE GOLD family group on the primary account so convergent Home Internet
-    // lines (e.g. WE GOLD 2300 Super 1500 GBs) pull their real group Home Internet bucket instead of the 0.1 GB stub.
-    const familyGroupByAcct = new Map<string, { groupId: string; fbbOfferId: string | null; fbbOfferName: string | null }>();
+    // Discover any FMC / WE GOLD family group on the primary session BEFORE switchAccount
+    // (WE's server-side cookie binds to the active account after switchAccount, so group-level
+    // queryFreeUnit with groupId must run while the session is still on the primary account!).
+    const familyFbbQuotaByService = new Map<
+      string,
+      { fu: ReturnType<typeof extractFreeUnitQuota>; planName: string | null }
+    >();
     try {
       const grpResp = await runCurlJson(
         `${MYWE_API}/v1/customer/getGroupSubscribers`,
@@ -820,27 +824,39 @@ export class MyWeQuotaService {
         : [];
       for (const g of grpList) {
         const gid = String(g.groupId ?? g.subsId ?? '').trim();
-        const acct = String(g.acctId ?? '').trim();
-        if (!gid || !acct) continue;
-        let fbbOfferId: string | null = null;
-        let fbbOfferName: string | null = null;
-        const gOffResp = await runCurlJson(
-          `${MYWE_API}/cz/v1/offering/queryPurchasedGroupOffering`,
-          cookieFile,
-          { groupId: gid },
-          hdrMaster,
-        ).catch(() => ({} as Record<string, unknown>));
+        if (!gid) continue;
+        const [gOffResp, gMemResp] = await Promise.all([
+          runCurlJson(`${MYWE_API}/cz/v1/offering/queryPurchasedGroupOffering`, cookieFile, { groupId: gid }, hdrMaster).catch(() => ({} as Record<string, unknown>)),
+          runCurlJson(`${MYWE_API}/v1/customer/getGroupMembers`, cookieFile, { groupId: gid, startNum: 0, pageSize: 100 }, hdrMaster).catch(() => ({} as Record<string, unknown>)),
+        ]);
         const instList = Array.isArray((gOffResp.body as Record<string, unknown> | undefined)?.offeringInstance)
           ? ((gOffResp.body as Record<string, unknown>).offeringInstance as Array<Record<string, unknown>>)
           : [];
         const fbbOff =
           instList.find((o) => String(o.offeringType ?? '') === '10') ??
           instList.find((o) => /super|mega|ultra|max|\d+\s*gb/i.test(String(o.offeringName ?? '')));
-        if (fbbOff) {
-          fbbOfferId = fbbOff.offeringId ? String(fbbOff.offeringId) : null;
-          fbbOfferName = fbbOff.offeringName ? String(fbbOff.offeringName).trim() : null;
+        const fbbOfferId = fbbOff?.offeringId ? String(fbbOff.offeringId) : null;
+        const fbbOfferName = fbbOff?.offeringName ? String(fbbOff.offeringName).trim() : null;
+        if (!fbbOfferId) continue;
+
+        const members = Array.isArray((gMemResp.body as Record<string, unknown> | undefined)?.groupMembers)
+          ? ((gMemResp.body as Record<string, unknown>).groupMembers as Array<Record<string, unknown>>)
+          : [];
+        for (const mem of members) {
+          const mServ = String(mem.memberServiceNumber ?? '').trim().toUpperCase();
+          const mSubId = String(mem.memberSubsId ?? '').trim();
+          if (!mServ.startsWith('FBB') || !mSubId) continue;
+          const grpUnitsResp = await runCurlJson(
+            `${MYWE_API}/cz/cbs/bb/queryFreeUnit`,
+            cookieFile,
+            { subscriberId: mSubId, groupId: gid, mainOfferId: fbbOfferId, needQueryPoint: true },
+            hdrMaster,
+          ).catch(() => ({} as Record<string, unknown>));
+          const grpFu = extractFreeUnitQuota(grpUnitsResp);
+          if (grpFu.totalGb !== null && grpFu.totalGb > 1) {
+            familyFbbQuotaByService.set(mServ, { fu: grpFu, planName: fbbOfferName });
+          }
         }
-        familyGroupByAcct.set(acct, { groupId: gid, fbbOfferId, fbbOfferName });
       }
     } catch {
       // Non-family accounts simply skip group lookup
@@ -901,26 +917,11 @@ export class MyWeQuotaService {
       let fu = extractFreeUnitQuota(unitsResp);
       let resolvedPlanName = offerMeta.planName;
 
-      // For convergent FMC / WE GOLD lines (where individual queryFreeUnit returns a 0.1 GB stub),
-      // query the family group's Home Internet bucket using `groupId` + group `mainOfferId`!
-      const famGroup = swAcctId ? familyGroupByAcct.get(swAcctId) : undefined;
-      if (famGroup && famGroup.fbbOfferId && (fu.totalGb === null || fu.totalGb <= 1)) {
-        const grpUnitsResp = await runCurlJson(
-          `${MYWE_API}/cz/cbs/bb/queryFreeUnit`,
-          cookieFile,
-          {
-            subscriberId: swSubId,
-            groupId: famGroup.groupId,
-            mainOfferId: famGroup.fbbOfferId,
-            needQueryPoint: true,
-          },
-          hdrMaster,
-        ).catch(() => ({} as Record<string, unknown>));
-        const grpFu = extractFreeUnitQuota(grpUnitsResp);
-        if (grpFu.totalGb !== null && grpFu.totalGb > 1) {
-          fu = grpFu;
-          if (famGroup.fbbOfferName) resolvedPlanName = famGroup.fbbOfferName;
-        }
+      // Apply pre-fetched FMC / WE GOLD family group Home Internet bucket (e.g. 1500 GB) when individual queryFreeUnit returned a 0.1 GB stub
+      const preFam = familyFbbQuotaByService.get(fbbId.toUpperCase());
+      if (preFam && (fu.totalGb === null || fu.totalGb <= 1)) {
+        fu = preFam.fu;
+        if (preFam.planName) resolvedPlanName = preFam.planName;
       }
 
       const balEgp = parseBalanceEgp(balResp);
