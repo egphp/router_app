@@ -125,3 +125,42 @@ test('parseBalanceEgp and parseOfferMetadata scale WE 1/10000 EGP units', () => 
   assert.equal(meta.planQuotaGb, 1500);
   assert.equal(meta.renewalCostEgp, 1650);
 });
+
+test('extractFreeUnitQuota extracts WE GOLD 2300 Home Internet (tabId 7, MB unit 1108) and ignores Minutes/Mobile tabs', () => {
+  const fu = extractFreeUnitQuota({
+    body: [
+      {
+        tabId: '1',
+        freeUnitType: 'VOICE_CALLS_USAGE_POSTPAID',
+        measureUnit: '1004',
+        freeUnitBeanDetailList: [{ initialAmount: 10000, currentAmount: 10000, measureUnit: '1004' }],
+      },
+      {
+        tabId: '2',
+        freeUnitType: 'MOBILE_INTERNET_USAGE_POSTPAID',
+        measureUnit: '1108',
+        freeUnitBeanDetailList: [{ initialAmount: 133120, currentAmount: 133112, measureUnit: '1108' }],
+      },
+      {
+        tabId: '7',
+        freeUnitType: 'ADSL_USAGE_POSTPAID',
+        tabName: 'Home Internet',
+        measureUnit: '1108',
+        freeUnitBeanDetailList: [
+          {
+            initialAmount: 1536000.0,
+            currentAmount: 1533993.94,
+            measureUnit: '1108',
+            effectiveTime: 1798754400000,
+            expireTime: 1801432800000,
+            originType: 'Main Quota',
+            remainingDaysForRenewal: 30,
+          },
+        ],
+      },
+    ],
+  });
+  assert.equal(fu.totalGb, 1500);
+  assert.equal(fu.remainingGb, 1498.04);
+  assert.equal(fu.usedGb, 1.96);
+});

@@ -266,8 +266,13 @@ export function extractFreeUnitQuota(unitsResp: Record<string, unknown>): {
 
   for (const grp of groups) {
     const grpType = String(grp.freeUnitType ?? grp.tabName ?? grp.freeUnitTypeName ?? '').toLowerCase();
-    // Skip non-data mobile voice/SMS groups if any
-    if (/voice|minute|sms|call/.test(grpType) && !/data|internet|adsl|fbb|vdsl/.test(grpType)) {
+    const tabId = String(grp.tabId ?? '');
+    // Skip non-data voice/SMS AND skip Mobile Internet tabs when reading Home Internet (FBB)
+    if (
+      /voice|minute|sms|call|mobile_internet|mobile internet/.test(grpType) ||
+      tabId === '1' ||
+      tabId === '2'
+    ) {
       continue;
     }
 
@@ -800,6 +805,47 @@ export class MyWeQuotaService {
     const records: MyWeLineQuotaRecord[] = [];
     let configDirty = false;
 
+    // Discover any FMC / WE GOLD family group on the primary account so convergent Home Internet
+    // lines (e.g. WE GOLD 2300 Super 1500 GBs) pull their real group Home Internet bucket instead of the 0.1 GB stub.
+    const familyGroupByAcct = new Map<string, { groupId: string; fbbOfferId: string | null; fbbOfferName: string | null }>();
+    try {
+      const grpResp = await runCurlJson(
+        `${MYWE_API}/v1/customer/getGroupSubscribers`,
+        cookieFile,
+        { subscriberId: session.subscriberId, startNum: 0, pageSize: 100 },
+        hdrMaster,
+      );
+      const grpList = Array.isArray((grpResp.body as Record<string, unknown> | undefined)?.subscriberList)
+        ? ((grpResp.body as Record<string, unknown>).subscriberList as Array<Record<string, unknown>>)
+        : [];
+      for (const g of grpList) {
+        const gid = String(g.groupId ?? g.subsId ?? '').trim();
+        const acct = String(g.acctId ?? '').trim();
+        if (!gid || !acct) continue;
+        let fbbOfferId: string | null = null;
+        let fbbOfferName: string | null = null;
+        const gOffResp = await runCurlJson(
+          `${MYWE_API}/cz/v1/offering/queryPurchasedGroupOffering`,
+          cookieFile,
+          { groupId: gid },
+          hdrMaster,
+        ).catch(() => ({} as Record<string, unknown>));
+        const instList = Array.isArray((gOffResp.body as Record<string, unknown> | undefined)?.offeringInstance)
+          ? ((gOffResp.body as Record<string, unknown>).offeringInstance as Array<Record<string, unknown>>)
+          : [];
+        const fbbOff =
+          instList.find((o) => String(o.offeringType ?? '') === '10') ??
+          instList.find((o) => /super|mega|ultra|max|\d+\s*gb/i.test(String(o.offeringName ?? '')));
+        if (fbbOff) {
+          fbbOfferId = fbbOff.offeringId ? String(fbbOff.offeringId) : null;
+          fbbOfferName = fbbOff.offeringName ? String(fbbOff.offeringName).trim() : null;
+        }
+        familyGroupByAcct.set(acct, { groupId: gid, fbbOfferId, fbbOfferName });
+      }
+    } catch {
+      // Non-family accounts simply skip group lookup
+    }
+
     for (const item of fbbItems) {
       const fbbId = String(item.servNumber ?? '').trim();
       const serviceNumber = normalizeLandlineFromFbb(fbbId);
@@ -852,7 +898,31 @@ export class MyWeQuotaService {
         hdrSw,
       );
 
-      const fu = extractFreeUnitQuota(unitsResp);
+      let fu = extractFreeUnitQuota(unitsResp);
+      let resolvedPlanName = offerMeta.planName;
+
+      // For convergent FMC / WE GOLD lines (where individual queryFreeUnit returns a 0.1 GB stub),
+      // query the family group's Home Internet bucket using `groupId` + group `mainOfferId`!
+      const famGroup = swAcctId ? familyGroupByAcct.get(swAcctId) : undefined;
+      if (famGroup && famGroup.fbbOfferId && (fu.totalGb === null || fu.totalGb <= 1)) {
+        const grpUnitsResp = await runCurlJson(
+          `${MYWE_API}/cz/cbs/bb/queryFreeUnit`,
+          cookieFile,
+          {
+            subscriberId: swSubId,
+            groupId: famGroup.groupId,
+            mainOfferId: famGroup.fbbOfferId,
+            needQueryPoint: true,
+          },
+          hdrMaster,
+        ).catch(() => ({} as Record<string, unknown>));
+        const grpFu = extractFreeUnitQuota(grpUnitsResp);
+        if (grpFu.totalGb !== null && grpFu.totalGb > 1) {
+          fu = grpFu;
+          if (famGroup.fbbOfferName) resolvedPlanName = famGroup.fbbOfferName;
+        }
+      }
+
       const balEgp = parseBalanceEgp(balResp);
 
       // 100% deterministic auto-mapping to WAN1/WAN2:
@@ -921,7 +991,7 @@ export class MyWeQuotaService {
         accountId: swAcctId,
         pppoeUsername: matchedPppoe,
         ownerName: session.ownerName,
-        planName: offerMeta.planName,
+        planName: resolvedPlanName,
         planSpeedMbps: offerMeta.planSpeedMbps,
         status: statusText,
         totalGb: effectiveTotalGb,
