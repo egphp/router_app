@@ -953,6 +953,34 @@ export class RouterClient {
     });
   }
 
+  /** Read non-SSH, non-drain user WAN rules whose WAN differs from targetWan for write-ahead snapshot. */
+  async snapshotUserWanRulesForDrain(targetWanName: string): Promise<
+    Array<{ id: number; ipGroupName: string; wanRouteRuleEn: boolean; wanRouteRuleWAN: string }>
+  > {
+    const targetWan = targetWanName.trim().toUpperCase();
+    const current = await this.call<{ getWanRouteRules?: RawRouterWanRule[] }>(
+      ['getWanRouteRules'],
+      { getWanRouteRules: '' },
+    );
+    const rules = Array.isArray(current.getWanRouteRules) ? current.getWanRouteRules : [];
+    const out: Array<{ id: number; ipGroupName: string; wanRouteRuleEn: boolean; wanRouteRuleWAN: string }> = [];
+    for (const r of rules) {
+      const gName = String(r.IPGroupName ?? '').trim();
+      const low = gName.toLowerCase();
+      if (!gName || low.startsWith('ssh_wan') || low.startsWith('quota_drain_')) continue;
+      const rWan = String(r.wanRouteRuleWAN ?? '').trim().toUpperCase();
+      if (rWan !== targetWan && Boolean(r.wanRouteRuleEn)) {
+        out.push({
+          id: Number(r.ID),
+          ipGroupName: gName,
+          wanRouteRuleEn: Boolean(r.wanRouteRuleEn),
+          wanRouteRuleWAN: rWan,
+        });
+      }
+    }
+    return out;
+  }
+
   /**
    * Apply temporary Surplus-Quota Drain routing on Tenda W30E:
    * 1. Snapshots all existing non-SSH, non-drain WAN rules whose WAN != targetWan (or preserves existingSnapshot).
@@ -1048,8 +1076,10 @@ export class RouterClient {
         });
       }
 
+      const pace = () => new Promise((r) => setTimeout(r, 120));
       // Create fresh contiguous `quota_drain_*` IP groups and rules pointing to targetWan
       for (const slice of opts.ranges) {
+        await pace();
         const addGrp = await this.call<{ setIPGroupList?: number }>(['setIPGroupList'], {
           setIPGroupList: {
             type: 'add',
@@ -1068,6 +1098,7 @@ export class RouterClient {
           };
         }
 
+        await pace();
         const addRule = await this.call<{ setWanRouteRules?: number }>(['setWanRouteRules'], {
           setWanRouteRules: {
             type: 'add',

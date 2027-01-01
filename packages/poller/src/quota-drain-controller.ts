@@ -445,10 +445,21 @@ export async function reconcileQuotaDrain(
       JSON.stringify(state.drainRangesApplied) === JSON.stringify(desiredRanges);
 
     if (!sameRanges) {
+      // Write-ahead snapshot: read current pre-drain user rules from router and persist BEFORE mutating
+      // so a transient socket drop mid-apply can NEVER lose the restore snapshot!
+      let preSnapshot = state.ruleSnapshot;
+      if (!state.active || preSnapshot.length === 0) {
+        const snapRes = await router.snapshotUserWanRulesForDrain(target.wanName);
+        if (snapRes.length > 0) {
+          preSnapshot = snapRes;
+          saveQuotaDrainState(db, { ...state, ruleSnapshot: preSnapshot, lastEvaluatedAt: now });
+        }
+      }
+
       const applied = await router.applyQuotaDrainRoutes({
         targetWanName: target.wanName,
         ranges: desiredRanges,
-        existingSnapshot: state.active ? state.ruleSnapshot : undefined,
+        existingSnapshot: preSnapshot,
       });
       if (!applied.ok) {
         const errState: QuotaDrainState = {
